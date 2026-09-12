@@ -1,0 +1,58 @@
+[package]
+name        = "spellcheck-nv"
+version     = "0.0.1"
+description = "SymSpell over a dictionary the caller loads: the deletes index built once at a fixed edit distance, lookup ranked by distance then frequency, compound-word and no-space segmentation, a scoped Hunspell .dic/.aff reader, and a user dictionary that overlays.  Every lookup is `[]` and only loading a file is `[fs]`.  Interface only — every body is a todo()."
+license     = "Apache-2.0"
+
+# An INTERFACE release: every `pub fn` body is a `todo()`, so the
+# signatures and the effect rows are published and nothing is
+# implemented.  `novo pkg publish` recognises the shape and requires
+# both the draft stability and the 0.0.x version; the first
+# implementation is the 0.1.0 published over it.
+stability   = "draft"
+
+# `host`, and FIVE OF THE SIX MODULES DECLARE NOTHING.  `spellfault`,
+# `spelldict`, `spelllook`, `spellseg` and `spellhun` are `[]`
+# throughout: a dictionary is a value, the deletes index is arithmetic
+# over it, and every correction is a lookup in memory.  What performs
+# is `spellload`, whose whole subject is reading a word list off disk
+# — `[fs]`, once, at start-up.
+#
+# THIS PACKAGE IS ONE STEP FROM `core` AND SAYS WHICH STEP.  Everything
+# a caller does at run time is `[]`; the only thing that is not is the
+# file.  A consumer that embeds its word list, reads it over a socket,
+# or takes it from a database calls `spelldict.of_lines` and never
+# reaches `spellload` — and for that consumer this package IS `core` in
+# everything but its declared layer.  The alternative, `layer = "core"`
+# with `host_modules = ["spellload"]`, was considered and rejected: the
+# subject here is checking spelling on a machine that has a dictionary
+# on it, and a `core` package with a host module advertises a `core`
+# package that a `core` consumer cannot actually use for the ordinary
+# case.
+layer       = "host"
+
+category    = "text"
+
+tags        = ["spelling", "symspell", "hunspell", "correction", "edit-distance"]
+repository  = "https://github.com/novolang/spellcheck-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.8.9"
+
+# A library: no `main`, so `novo pkg build` type-checks and
+# effect-checks every module under `src/` and writes no binary.
+
+[docs.pages]
+"README.md" = "Correcting a word, and the index that makes it fast"
+
+[dependencies]
+# The verification distance.  SymSpell's deletes index answers
+# CANDIDATES; the real Damerau-Levenshtein distance between the query
+# and each candidate is what ranks them, and `fuzzydist.osa_within` is
+# that arithmetic with the bound already in it.  Writing a second one
+# here would be a second original that drifts.  `core`.
+fuzzy-nv = "^0.0.1"
+
+# Case folding, so `STRASSE` and `straße` are one dictionary entry, and
+# the grapheme boundaries the edit distance counts in.  The `UniData`
+# is the caller's — see the README on its size.  `core`.
+unicode-nv = "^0.0.1"

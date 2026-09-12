@@ -1,0 +1,188 @@
+// spellload.nv — reading a word list off disk, and nothing else.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// **`[fs]`, AND THIS IS THE ONLY MODULE IN THE PACKAGE THAT PERFORMS
+// ANYTHING.**  Every other row is `[]`: the dictionary, the index, the
+// lookup, the segmentation and the Hunspell reader are all values and
+// arithmetic.  Every function here is a two-line convenience over
+// `std.fs` and its `[]` counterpart in another module, and a caller
+// that has its word list some other way — embedded in the binary, read
+// over a socket, taken from a database row, carried in a zip — never
+// reaches this module and never spends the effect.
+//
+// **THE WORD LISTS ARE NOT IN THIS PACKAGE**, and that is deliberate.
+// What a caller should expect:
+//
+//   SymSpell's ENGLISH FREQUENCY LIST — `frequency_dictionary_en_82_765.txt`
+//   from the SymSpell repository (MIT): 82,765 words with counts, about
+//   600 KB.  Counts are from the Google Books Ngram corpus crossed with
+//   SCOWL.  This is the list every SymSpell benchmark is quoted
+//   against, so a port measured on anything else is not comparable.
+//
+//   SymSpell's ENGLISH BIGRAM LIST — `frequency_bigramdictionary_en_243_342.txt`:
+//   243,342 word pairs, about 5 MB.  Only `spellseg.segment_with`
+//   wants it; the README says what is lost without it.
+//
+//   HUNSPELL DICTIONARIES — one `.dic` and one `.aff` per language,
+//   from the LibreOffice or Mozilla collections.  `en_US` is about 550
+//   KB of `.dic` and 20 KB of `.aff`; German, Hungarian and Polish are
+//   larger, and their `.aff` files use options this package refuses by
+//   name.  Licences differ per language (LGPL, MPL, BSD, and a few
+//   with their own terms) and each dictionary carries its own — which
+//   is the second reason none of them is vendored here: a package that
+//   shipped a hundred word lists would be a package shipping a hundred
+//   licences.
+//
+//   AND THE INDEX IS LARGER THAN ANY OF THEM.  600 KB of English word
+//   list becomes roughly 2.7 million delete entries at distance 2.
+//   `spelldict.index_size` is the number, and a program on a small
+//   machine should measure it before choosing a distance.
+//
+// A caller downloads what it needs, once, and points these functions
+// at it.  There is no fetch here: a library that downloaded a file
+// would be a library making a network request nobody asked for.
+
+use std.fs
+use std.list
+
+// A dictionary from a word-list file.
+//
+// `[fs]`.  Two lines over `std.fs.read_to_string` and
+// `spelldict.of_lines`; a caller that already has the text calls the
+// second directly and stays at `[]`.
+//
+// ```novo ignore
+// use spellload
+// use spelldict
+//
+// fn build(path: Str) -> Result<SpellDict, SpellFault> [fs]
+//     spellload.dictionary(spelldict.language("en"),
+//                          spelldict.default_params(), path, " ")
+// ```
+pub fn dictionary(l: SpellLanguage, p: SpellParams, path: Str,
+                  separator: Str) -> Result<SpellDict, SpellFault> [fs]
+    todo("spellcheck-nv.spellload.dictionary")
+
+// A bigram dictionary from a word-pair file.
+//
+// `[fs]`.
+//
+// ```novo ignore
+// use spellload
+//
+// fn build(path: Str) -> Result<SpellBigrams, SpellFault> [fs]
+//     spellload.bigrams(path, " ")
+// ```
+pub fn bigrams(path: Str, separator: Str) -> Result<SpellBigrams, SpellFault> [fs]
+    todo("spellcheck-nv.spellload.bigrams")
+
+// A dictionary from a Hunspell `.dic` and `.aff` pair.
+//
+// `[fs]`.  Reads both, expands the affixes and builds the index.  The
+// words come out with a frequency of 1 each, because a Hunspell
+// dictionary has no counts — which is a real quality loss and is why
+// the English frequency list is preferred where one exists.
+//
+// ```novo ignore
+// use spellload
+// use spelldict
+//
+// fn build(dic: Str, aff: Str) -> Result<SpellDict, SpellFault> [fs]
+//     spellload.hunspell(spelldict.default_params(), dic, aff, "en")
+// ```
+pub fn hunspell(p: SpellParams, dic_path: Str, aff_path: Str,
+                tag: Str) -> Result<SpellDict, SpellFault> [fs]
+    todo("spellcheck-nv.spellload.hunspell")
+
+// The words a Hunspell pair expands to, without building an index.
+//
+// `[fs]`.  For a caller that wants the list itself — to merge it with
+// counts from elsewhere, to write it out, to count it.
+//
+// ```novo ignore
+// use spellload
+//
+// fn words(dic: Str, aff: Str) -> Result<[Str], SpellFault> [fs]
+//     spellload.hunspell_words(dic, aff)
+// ```
+pub fn hunspell_words(dic_path: Str, aff_path: Str) -> Result<[Str], SpellFault> [fs]
+    todo("spellcheck-nv.spellload.hunspell_words")
+
+// A user dictionary from a file of one word per line.
+//
+// `[fs]`.  A line beginning `-` is a forbidden word rather than an
+// added one, which is the convention every editor's personal
+// dictionary already uses.
+//
+// ```novo ignore
+// use spellload
+//
+// fn read(path: Str) -> Result<SpellUserDict, SpellFault> [fs]
+//     spellload.user_dictionary(path)
+// ```
+pub fn user_dictionary(path: Str) -> Result<SpellUserDict, SpellFault> [fs]
+    todo("spellcheck-nv.spellload.user_dictionary")
+
+// Write a user dictionary back.
+//
+// `[fs]`.  The other half of `user_dictionary`, because a checker that
+// can learn a word and cannot remember it is a checker that asks the
+// same question every session.
+//
+// ```novo ignore
+// use spellload
+//
+// fn write(u: SpellUserDict, path: Str) -> Result<Int, SpellFault> [fs]
+//     spellload.save_user_dictionary(u, path)
+// ```
+pub fn save_user_dictionary(u: SpellUserDict, path: Str) -> Result<Int, SpellFault> [fs]
+    todo("spellcheck-nv.spellload.save_user_dictionary")
+
+// Whether a path holds something this package can read as a word list.
+//
+// `[fs]`.  A question rather than a failed load, so a program scanning
+// a directory of dictionaries need not treat "not one" as an error.
+//
+// ```novo ignore
+// use spellload
+//
+// fn probe(path: Str) -> Bool [fs]
+//     spellload.is_word_list(path)
+// ```
+pub fn is_word_list(path: Str) -> Bool [fs]
+    todo("spellcheck-nv.spellload.is_word_list")
+
+// The name of SymSpell's English frequency list.
+//
+// A constant rather than a paragraph, so a program can name the file
+// it expects in an error message and a reader can search for it.
+//
+// ```novo
+// use spellload
+//
+// fn main() [io]
+//     println(spellload.EN_FREQUENCY_FILE)
+//     // : frequency_dictionary_en_82_765.txt
+// ```
+pub const EN_FREQUENCY_FILE = "frequency_dictionary_en_82_765.txt"
+
+// The name of SymSpell's English bigram list.
+pub const EN_BIGRAM_FILE = "frequency_bigramdictionary_en_243_342.txt"
+
+// How many words the English frequency list holds.
+//
+// Published so a caller can assert that the file it loaded is the one
+// every benchmark is quoted against, rather than a truncated copy.
+//
+// ```novo
+// use spellload
+//
+// fn main() [io]
+//     println("${spellload.EN_FREQUENCY_WORDS}")
+//     // : 82765
+// ```
+pub const EN_FREQUENCY_WORDS = 82765
+
+// How many pairs the English bigram list holds.
+pub const EN_BIGRAM_PAIRS = 243342

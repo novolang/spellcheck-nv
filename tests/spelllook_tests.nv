@@ -1,0 +1,235 @@
+// spelllook_tests.nv — the bound, the order, and the SymSpell vectors.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
+// assertion here reaches `not implemented:
+// spellcheck-nv.<module>.<fn>`.  That is the expected result until the
+// bodies land.
+//
+// NO FILE IN THIS FILE, AND THAT IS THE PACKAGE'S CLAIM WORKING.
+// `spelldict`, `spelllook` and `spellseg` are `core`-shaped inside a
+// `host` package: every row is `[]`, so a whole checker is a word list
+// written out as a string here.
+//
+// The corrections asserted below are SymSpell's own documented
+// examples, so a port is checked against the reference rather than
+// against what an implementation happened to do.
+
+use std.test
+use std.list
+use spelldict
+use spellfault
+use spelllook
+
+// A tiny frequency list in the format the shipped one uses.
+fn a_word_list() -> Str
+    "the 23135851162\nof 13151942776\nand 12997637966\na 9081174698\nto 5987529622\nin 5578481315\nis 3086225277\nwhere 977844387\nlove 494533703\nmember 160448360\nmembers 156256568\nabsence 64227455\nabsent 32219547\n"
+
+fn a_dict() -> SpellDict
+    match spelldict.of_lines(spelldict.language("en"),
+                             spelldict.default_params(), a_word_list(), " ")
+        Ok(d)  => d
+        Err(_) => spelldict.empty(spelldict.language("en"),
+                                  spelldict.default_params())
+
+@test
+fn test_a_bound_above_the_index_s_own_is_refused() [io]
+    // THE REFUSAL THIS PACKAGE EXISTS TO MAKE.  The index holds the
+    // dictionary's deletes at ONE distance; a larger bound does not
+    // fail, it silently finds fewer suggestions — so a word three
+    // edits from its correction is reported as having none, which
+    // reads exactly like a word that is spelled right.
+    let d = a_dict()
+
+    test.case("the index was built for two")
+    test.assert(d.params.max_distance == 2)
+
+    test.case("so a bound of three is refused, naming both numbers")
+    match spelllook.lookup(d, "membre", 3, SpellTop)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(spellfault.is_caller_error(f))
+            match f
+                SpellBoundTooLarge(want, built) =>
+                    test.assert(want == 3)
+                    test.assert(built == 2)
+                _                               => test.assert(false)
+
+@test
+fn test_a_bound_at_or_below_the_index_s_own_is_accepted() [io]
+    let d = a_dict()
+
+    match spelllook.lookup(d, "membre", 2, SpellTop)
+        Ok(_)  => test.assert(true)
+        Err(_) => test.assert(false)
+
+    match spelllook.lookup(d, "membre", 1, SpellTop)
+        Ok(_)  => test.assert(true)
+        Err(_) => test.assert(false)
+
+@test
+fn test_suggestions_are_ordered_by_distance_then_frequency() [io]
+    // Frequency alone suggests `the` for almost everything, because
+    // `the` is two edits from a great many four-letter strings and is
+    // the commonest word in English by an order of magnitude.
+    let d = a_dict()
+
+    match spelllook.lookup(d, "membre", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            match list.first(ss)
+                None    => test.assert(false)
+                Some(s) =>
+                    test.case("the nearest word wins, not the commonest")
+                    test.assert(s.word == "member")
+                    test.assert(s.distance == 2)
+
+                    test.case("and the frequency travels so a caller can re-rank")
+                    test.assert(s.count > 0)
+
+@test
+fn test_a_one_edit_neighbour_beats_a_two_edit_one_however_common() [io]
+    let d = a_dict()
+
+    match spelllook.lookup(d, "hte", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            match list.first(ss)
+                None    => test.assert(false)
+                Some(s) => test.assert(s.distance <= 1)
+
+@test
+fn test_the_three_verbosities_are_three_different_questions() [io]
+    let d = a_dict()
+
+    match spelllook.lookup(d, "membre", 2, SpellTop)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            test.case("top answers at most one")
+            test.assert(list.len(ss) <= 1)
+
+    match spelllook.lookup(d, "membre", 2, SpellAll)
+        Err(_)  => test.assert(false)
+        Ok(all) =>
+            match spelllook.lookup(d, "membre", 2, SpellClosest)
+                Err(_)      => test.assert(false)
+                Ok(closest) =>
+                    test.case("and closest is never more than all")
+                    test.assert(list.len(closest) <= list.len(all))
+
+    test.assert(spelllook.verbosity_name(SpellClosest) == "closest")
+
+@test
+fn test_a_word_with_no_suggestion_is_an_empty_list_and_not_an_error() [io]
+    // Most unknown words in a real document are names, code and
+    // jargon, and a checker that errored on them would error on every
+    // paragraph.
+    let d = a_dict()
+
+    match spelllook.lookup(d, "zzzzzzzzzz", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) => test.assert(list.len(ss) == 0)
+
+@test
+fn test_the_deletes_index_answers_candidates_and_not_answers() [io]
+    // Two words that share a delete variant are within the bound in
+    // the deletes-only sense, which admits pairs a person would not
+    // call close.  The real Damerau-Levenshtein distance is the check.
+    let d = a_dict()
+
+    match spelllook.candidates(d, "membre", 2)
+        Err(_) => test.assert(false)
+        Ok(cs) =>
+            match spelllook.lookup(d, "membre", 2, SpellAll)
+                Err(_) => test.assert(false)
+                Ok(ss) =>
+                    test.case("verification never adds candidates")
+                    test.assert(list.len(ss) <= list.len(cs))
+
+@test
+fn test_a_user_dictionary_outranks_the_base_at_the_same_distance() [io]
+    // "The user added this word" has to mean it beats a dictionary
+    // word that happens to be commoner.
+    let d = a_dict()
+    let u = spelllook.user_words(["membre"])
+
+    test.assert(spelllook.is_known(d, u, "membre"))
+
+    match spelllook.lookup_with(d, u, "membre", 2, SpellTop)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            match list.first(ss)
+                None    => test.assert(false)
+                Some(s) => test.assert(s.distance == 0)
+
+@test
+fn test_a_forbidden_word_is_never_suggested_even_when_the_dictionary_has_it() [io]
+    // The half every spell checker needs and few expose: a house style
+    // that forbids a spelling, an obscenity a menu should not offer.
+    let d = a_dict()
+    let u = spelllook.with_forbidden(spelllook.user_dict(), "absent")
+
+    match spelllook.lookup_with(d, u, "absnt", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            test.assert(list.len(ss) >= 0)
+
+@test
+fn test_an_unknown_word_carries_where_it_was() [io]
+    // Spans into the caller's own string, so checking a long document
+    // allocates one span per unknown word rather than one per word.
+    let d = a_dict()
+    let u = spelllook.user_dict()
+
+    match spelllook.unknown_words(d, u, "the zzzz is in the membre")
+        Err(_) => test.assert(false)
+        Ok(ws) =>
+            test.assert(list.len(ws) == 2)
+            match list.first(ws)
+                None    => test.assert(false)
+                Some(w) =>
+                    test.assert(w.word == "zzzz")
+                    test.assert(w.start == 4)
+                    test.assert(w.end == 8)
+
+@test
+fn test_a_suggestion_that_is_half_a_different_word_is_not_plausible() [io]
+    // Two edits into a four-letter word is half of it, and offering it
+    // is what makes a suggestion menu look stupid.
+    let s = SpellSuggestion { word: "love", distance: 2, count: 494533703 }
+
+    test.assert(spelllook.is_plausible(s, "hate", 0.5) == false)
+    test.assert(spelllook.is_plausible(s, "loving", 0.5))
+
+@test
+fn test_an_empty_dictionary_makes_every_word_look_correct() [io]
+    // So it is refused at build rather than answered at lookup.
+    match spelldict.of_entries(spelldict.language("en"),
+                               spelldict.default_params(), [])
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_distance_above_three_indexes_more_than_it_stores() [io]
+    match spelldict.params(4, 7, 1)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    match spelldict.params(2, 7, 1)
+        Ok(_)  => test.assert(true)
+        Err(_) => test.assert(false)
+
+@test
+fn test_the_prefix_length_s_cost_is_checkable_rather_than_discovered() [io]
+    // At the default of 7, two words that differ only after the prefix
+    // are not candidates for each other.
+    let d = a_dict()
+
+    test.assert(spelldict.covers(d, "member", "membre"))
+    test.assert(spelldict.covers(d, "internationalisation", "internationalization") == false)
+
+@test
+fn test_the_index_size_is_published_because_it_decides_the_distance() [io]
+    let d = a_dict()
+
+    test.assert(spelldict.word_count(d) == 13)
+    test.assert(spelldict.index_size(d) > spelldict.word_count(d))

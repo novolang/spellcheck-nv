@@ -1,0 +1,290 @@
+// spelllook.nv — the lookup, and the order suggestions come back in.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// `core`-shaped inside a `host` package: every row here is `[]`.  A
+// correction is a hash probe and some arithmetic over a dictionary the
+// caller already holds, so `tests/spelllook_tests.nv` corrects a
+// document with no file anywhere in it.
+//
+// **SUGGESTIONS ARE ORDERED BY DISTANCE FIRST AND FREQUENCY SECOND,
+// AND THAT ORDER IS THE QUALITY OF A SPELL CHECKER.**  Frequency alone
+// suggests `the` for almost everything, because `the` is two edits
+// from a great many four-letter strings and is the commonest word in
+// English by an order of magnitude.  Distance alone suggests whichever
+// one-edit neighbour happened to be indexed first, which for `hte` is
+// as likely to be `ate` as `the`.  The pair is what makes the first
+// suggestion usually right, and it is what `SpellSuggestion` carries
+// both halves of so a caller can re-rank with knowledge this package
+// does not have — a keyboard layout, a document's own vocabulary, the
+// word the user typed last time.
+//
+// AND THE VERIFICATION IS A REAL EDIT DISTANCE.  The deletes index
+// answers CANDIDATES, not answers: two words that share a delete
+// variant are within the bound in the deletes-only sense, which admits
+// pairs a person would not call close.  `fuzzydist.osa_within` is the
+// check, bounded so it stops as soon as the distance exceeds the
+// caller's limit.
+
+use std.list
+use fuzzydist
+
+// How many suggestions a lookup answers.
+//
+// SymSpell's own three, kept because they are three genuinely
+// different questions rather than a limit.
+pub enum SpellVerbosity
+    // The best one, or none.  What an autocorrect wants, and the only
+    // mode that can stop as soon as it has a distance-1 hit.
+    SpellTop
+    // Every suggestion at the SMALLEST distance found.  What a menu
+    // wants: five alternatives one edit away are all plausible, and a
+    // sixth two edits away is noise beside them.
+    SpellClosest
+    // Every suggestion within the bound.  For a caller doing its own
+    // ranking, and the mode whose cost is the whole candidate set.
+    SpellAll
+
+// The name in a configuration file.
+//
+// ```novo
+// use spelllook
+//
+// fn main() [io]
+//     println(spelllook.verbosity_name(SpellClosest))
+//     // : closest
+// ```
+pub fn verbosity_name(v: SpellVerbosity) -> Str []
+    todo("spellcheck-nv.spelllook.verbosity_name")
+
+// One suggestion.
+pub struct SpellSuggestion
+    word: Str
+    // The real Damerau-Levenshtein distance, not the deletes-index
+    // one.
+    distance: Int
+    // The dictionary's count for the word.  Carried so a caller can
+    // re-rank with knowledge this package does not have.
+    count: Int
+
+// Correct one word.
+//
+// **REFUSES A BOUND ABOVE THE DICTIONARY'S `max_distance`**, which is
+// the refusal this package exists to make: the index holds the
+// dictionary's deletes at one distance, and a larger bound does not
+// fail — it finds fewer suggestions, so a word three edits from its
+// correction is reported as having none, which reads exactly like a
+// word that is spelled right.
+//
+// Answers an EMPTY LIST for a word with no suggestion within the
+// bound, which is not an error: most unknown words in a real document
+// are names, code and jargon.
+//
+// ```novo
+// use spelllook
+// use spelldict
+//
+// fn fix(d: SpellDict, w: Str) -> Bool
+//     match spelllook.lookup(d, w, 2, SpellTop)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn lookup(d: SpellDict, word: Str, max_distance: Int,
+              v: SpellVerbosity) -> Result<[SpellSuggestion], SpellFault> []
+    todo("spellcheck-nv.spelllook.lookup")
+
+// Correct one word against a dictionary and a user dictionary
+// together.
+//
+// The overlay is checked FIRST and its hits sort before the base
+// dictionary's at the same distance, which is what "the user added
+// this word" has to mean — a word somebody explicitly taught the
+// checker must outrank a dictionary word that happens to be commoner.
+//
+// ```novo
+// use spelllook
+//
+// fn fix(d: SpellDict, u: SpellUserDict, w: Str) -> Bool
+//     match spelllook.lookup_with(d, u, w, 2, SpellTop)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn lookup_with(d: SpellDict, u: SpellUserDict, word: Str, max_distance: Int,
+                   v: SpellVerbosity) -> Result<[SpellSuggestion], SpellFault> []
+    todo("spellcheck-nv.spelllook.lookup_with")
+
+// A user dictionary: words added, and words told never to suggest.
+//
+// A VALUE, and separate from `SpellDict` rather than merged into it,
+// for a reason that is about the caller's storage rather than the
+// algorithm: a base dictionary is a hundred thousand words built once
+// and shared between documents, and a user dictionary is fifty words
+// that change and belong to one person.  Merging them would mean
+// rebuilding the expensive index every time somebody clicks "add to
+// dictionary".
+pub struct SpellUserDict
+    added: [SpellEntry]
+    // Words this checker must never suggest, even when the base
+    // dictionary has them.  The half every spell checker needs and
+    // few expose: a house style that forbids a spelling, a
+    // company-specific correction, an obscenity a suggestion menu
+    // should not offer.
+    forbidden: [Str]
+
+// An empty user dictionary.
+//
+// ```novo
+// use spelllook
+//
+// fn main() [io]
+//     println("${list.len(spelllook.user_dict().added)}")
+//     // : 0
+// ```
+pub fn user_dict() -> SpellUserDict []
+    todo("spellcheck-nv.spelllook.user_dict")
+
+// A user dictionary from words.
+//
+// ```novo
+// use spelllook
+//
+// fn main() [io]
+//     println("${list.len(spelllook.user_words(["novo", "orbit"]).added)}")
+//     // : 2
+// ```
+pub fn user_words(words: [Str]) -> SpellUserDict []
+    todo("spellcheck-nv.spelllook.user_words")
+
+// The same user dictionary with one more word.
+//
+// ```novo
+// use spelllook
+//
+// fn learn(u: SpellUserDict, w: Str) -> SpellUserDict
+//     spelllook.with_word(u, w)
+// ```
+pub fn with_word(u: SpellUserDict, word: Str) -> SpellUserDict []
+    todo("spellcheck-nv.spelllook.with_word")
+
+// The same user dictionary with a word that must never be suggested.
+//
+// ```novo
+// use spelllook
+//
+// fn ban(u: SpellUserDict, w: Str) -> SpellUserDict
+//     spelllook.with_forbidden(u, w)
+// ```
+pub fn with_forbidden(u: SpellUserDict, word: Str) -> SpellUserDict []
+    todo("spellcheck-nv.spelllook.with_forbidden")
+
+// Whether a word is known to the base dictionary or the overlay.
+//
+// The question a checker asks for every word in a document, and the
+// one that answers for the overwhelming majority of them.  Cheap: a
+// hash probe, with no deletes generated at all.
+//
+// ```novo
+// use spelllook
+//
+// fn ok(d: SpellDict, u: SpellUserDict, w: Str) -> Bool
+//     spelllook.is_known(d, u, w)
+// ```
+pub fn is_known(d: SpellDict, u: SpellUserDict, word: Str) -> Bool []
+    todo("spellcheck-nv.spelllook.is_known")
+
+// Every word of a text that is not known, with where it is.
+//
+// The call a document checker makes.  Spans into the caller's own
+// string rather than copies, so checking a long document allocates one
+// span per unknown word instead of one per word.
+//
+// ```novo
+// use spelllook
+//
+// fn problems(d: SpellDict, u: SpellUserDict, text: Str) -> Bool
+//     match spelllook.unknown_words(d, u, text)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn unknown_words(d: SpellDict, u: SpellUserDict,
+                     text: Str) -> Result<[SpellSpan], SpellFault> []
+    todo("spellcheck-nv.spelllook.unknown_words")
+
+// One word's position in a text.
+pub struct SpellSpan
+    // Byte offsets into the caller's own string.
+    start: Int
+    end: Int
+    word: Str
+
+// Whether a suggestion is worth offering at all.
+//
+// The rule every checker reinvents, written once: a suggestion whose
+// distance is a large fraction of the word's own length is a different
+// word rather than a correction — two edits into a four-letter word is
+// half of it — and offering it is what makes a suggestion menu look
+// stupid.  `ratio` is the fraction, and the default is stated in the
+// README rather than hidden.
+//
+// ```novo
+// use spelllook
+//
+// fn worth_it(s: SpellSuggestion, w: Str) -> Bool
+//     spelllook.is_plausible(s, w, 0.5)
+// ```
+pub fn is_plausible(s: SpellSuggestion, word: Str, ratio: Float) -> Bool []
+    todo("spellcheck-nv.spelllook.is_plausible")
+
+// The suggestions re-sorted by a caller's own score.
+//
+// A NAMED FUNCTION rather than a closure, and it takes the suggestion
+// and the original word: a keyboard-layout re-ranker needs both, and
+// so does one that prefers the word the user typed last time.
+// Published because the default order is deliberately ignorant of
+// everything except the dictionary, and the knowledge that improves it
+// belongs to the application.
+//
+// ```novo
+// use spelllook
+//
+// fn rescored(ss: [SpellSuggestion], w: Str, score: fn(SpellSuggestion, Str) -> Int) -> Int
+//     list.len(spelllook.rerank(ss, w, score))
+// ```
+pub fn rerank(ss: [SpellSuggestion], word: Str,
+              score: fn(SpellSuggestion, Str) -> Int) -> [SpellSuggestion] []
+    todo("spellcheck-nv.spelllook.rerank")
+
+// The distance between two words, bounded.
+//
+// `fuzzydist.osa_within` with this package's own normalisation applied
+// first, so a caller measuring a suggestion gets the number the
+// ranking used rather than one computed over unfolded text.
+//
+// ```novo
+// use spelllook
+//
+// fn apart(d: SpellDict, a: Str, b: Str) -> Int
+//     match spelllook.distance(d, a, b, 2)
+//         Some(n) => n
+//         None    => -1
+// ```
+pub fn distance(d: SpellDict, a: Str, b: Str, max: Int) -> ?Int []
+    todo("spellcheck-nv.spelllook.distance")
+
+// The candidates the deletes index produces, before verification.
+//
+// Published because it is the algorithm, and because the gap between
+// this and `lookup`'s answer is what a person tuning `prefix_length`
+// needs to see: a large candidate set and a small answer means the
+// index is doing work the verification throws away.
+//
+// ```novo
+// use spelllook
+//
+// fn how_many(d: SpellDict, w: Str) -> Int
+//     match spelllook.candidates(d, w, 2)
+//         Ok(cs) => list.len(cs)
+//         Err(_) => 0
+// ```
+pub fn candidates(d: SpellDict, word: Str, max_distance: Int) -> Result<[Str], SpellFault> []
+    todo("spellcheck-nv.spelllook.candidates")

@@ -1,0 +1,226 @@
+// spellseg_tests.nv — the cost function, asserted against the one it
+// beats, and the Hunspell reader's scope.
+//
+// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
+// assertion here reaches `not implemented:
+// spellcheck-nv.<module>.<fn>`.
+
+use std.test
+use std.list
+use spelldict
+use spellhun
+use spelllook
+use spellseg
+
+fn a_word_list() -> Str
+    "the 23135851162\nof 13151942776\nand 12997637966\na 9081174698\nto 5987529622\nin 5578481315\nis 3086225277\nwhere 977844387\nlove 494533703\nquick 61658379\nbrown 76093054\nfox 42084578\nwhereas 27889186\nas 3178406225\nget 2131049873\nher 2211239639\ntogether 373858823\ninput 315851212\nput 720398104\n"
+
+fn a_dict() -> SpellDict
+    match spelldict.of_lines(spelldict.language("en"),
+                             spelldict.default_params(), a_word_list(), " ")
+        Ok(d)  => d
+        Err(_) => spelldict.empty(spelldict.language("en"),
+                                  spelldict.default_params())
+
+@test
+fn test_text_with_no_spaces_is_split_by_probability_and_not_by_word_count() [io]
+    // Maximising the NUMBER of dictionary words splits `whereas` into
+    // `where` + `as`.  The product of the parts' probabilities does
+    // not, and that is the whole argument for the cost function.
+    let d = a_dict()
+
+    match spellseg.segment(d, "whereas", 24)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            test.case("one common word beats two")
+            test.assert(list.len(s.parts) == 1)
+            test.assert(s.text == "whereas")
+
+@test
+fn test_the_naive_rule_is_published_as_the_wrong_answer() [io]
+    // A cost function is only defensible against the ones it beats,
+    // and a package that argued in prose alone could not notice an
+    // implementation that silently used the other.
+    let d = a_dict()
+
+    match spellseg.naive_word_count(d, "whereas", 24)
+        Err(_)  => test.assert(false)
+        Ok(bad) =>
+            match spellseg.segment(d, "whereas", 24)
+                Err(_)   => test.assert(false)
+                Ok(good) =>
+                    test.case("the two rules disagree, and the good one is shorter")
+                    test.assert(list.len(bad.parts) > list.len(good.parts))
+
+@test
+fn test_a_greedy_longest_word_rule_gets_together_wrong_the_other_way() [io]
+    let d = a_dict()
+
+    match spellseg.segment(d, "together", 24)
+        Err(_) => test.assert(false)
+        Ok(s)  => test.assert(s.text == "together")
+
+@test
+fn test_a_sentence_with_no_spaces_comes_back_with_them() [io]
+    let d = a_dict()
+
+    match spellseg.segment(d, "thequickbrownfox", 24)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            test.assert(s.text == "the quick brown fox")
+            test.assert(s.unknown_parts == 0)
+
+@test
+fn test_the_score_is_a_sum_of_logarithms_because_a_product_underflows() [io]
+    // A dozen probabilities each around 1e-5 multiplied together is
+    // below what a float holds.
+    let d = a_dict()
+
+    test.assert(spellseg.log_probability(d, "the") < 0.0)
+    test.assert(spellseg.log_probability(d, "the") > spellseg.log_probability(d, "fox"))
+
+    match spellseg.segment(d, "thequickbrownfox", 24)
+        Err(_) => test.assert(false)
+        Ok(s)  => test.assert(s.log_probability < 0.0)
+
+@test
+fn test_bigrams_tell_in_put_from_input() [io]
+    // Unigram probabilities alone cannot: `put` and `in` are both
+    // common, and the pair is not.
+    let d = a_dict()
+    let b = spellseg.bigrams_of_lines("in put 122\nthe quick 8942\n", " ")
+
+    match b
+        Err(_) => test.assert(false)
+        Ok(bi) =>
+            test.assert(spellseg.bigram_count(bi, "in", "put") == 122)
+
+            match spellseg.segment_with(d, bi, "input", 24)
+                Err(_) => test.assert(false)
+                Ok(s)  => test.assert(s.text == "input")
+
+@test
+fn test_an_empty_bigram_dictionary_makes_the_two_segmenters_agree() [io]
+    // The honest default rather than a refusal.
+    let d = a_dict()
+
+    test.assert(spellseg.no_bigrams().total == 0)
+
+    match spellseg.segment_with(d, spellseg.no_bigrams(), "thequickbrownfox", 24)
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            match spellseg.segment(d, "thequickbrownfox", 24)
+                Err(_) => test.assert(false)
+                Ok(b)  => test.assert(a.text == b.text)
+
+@test
+fn test_a_compound_correction_reaches_what_no_per_word_lookup_can() [io]
+    // Correcting `elove` in isolation gives `alove` or `glove`, and
+    // correcting `th` gives `the`; the two are wrong together.
+    let d = a_dict()
+
+    match spellseg.correct_compound(d, "whereis th elove", 2)
+        Err(_) => test.assert(false)
+        Ok(s)  => test.assert(s.text == "where is the love")
+
+@test
+fn test_a_compound_correction_respects_a_user_dictionary() [io]
+    let d = a_dict()
+    let u = spelllook.user_words(["elove"])
+
+    match spellseg.correct_compound_with(d, u, "th elove", 2)
+        Ok(_)  => test.assert(true)
+        Err(_) => test.assert(false)
+
+@test
+fn test_a_segmentation_of_random_characters_has_a_best_answer_too() [io]
+    // So `is_plausible` exists: it will be a list of one-letter words.
+    let d = a_dict()
+
+    match spellseg.segment(d, "xqzjvwkptrl", 24)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            test.assert(spellseg.is_plausible(s, 2.5) == false)
+            test.assert(spellseg.joined(s) == s.text)
+
+@test
+fn test_a_hunspell_aff_is_read_within_a_named_scope() [io]
+    // Every option outside it is refused by NAME, so the refusal and
+    // the README's table agree.
+    let aff = "SET UTF-8\nTRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'\nSFX S Y 1\nSFX S   0     s          .\n"
+
+    match spellhun.parse_aff(aff)
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            test.assert(a.encoding == "UTF-8")
+            test.assert(list.len(a.affixes) == 1)
+
+            test.case("TRY is carried rather than dropped")
+            test.assert(a.try_chars != "")
+
+@test
+fn test_a_compound_rule_is_refused_by_name_rather_than_half_expanded() [io]
+    // A silent partial expansion is worse than a refusal: the word
+    // list comes out missing its compounds and nothing says so.
+    let aff = "SET UTF-8\nCOMPOUNDRULE 2\nCOMPOUNDRULE n*1t\n"
+
+    match spellhun.parse_aff(aff)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellUnsupportedAffix(_, flag) => test.assert(flag == "COMPOUNDRULE")
+                _                              => test.assert(false)
+
+@test
+fn test_the_unsupported_options_are_listed_all_at_once() [io]
+    // A person deciding whether a dictionary is usable wants all of
+    // them, not a loop of edits.
+    let aff = "SET UTF-8\nCOMPOUNDRULE 1\nPHONE 1\nREP 1\n"
+
+    test.assert(list.len(spellhun.unsupported_in(aff)) == 3)
+    test.assert(spellhun.supports("SFX"))
+    test.assert(spellhun.supports("PHONE") == false)
+    test.assert(list.len(spellhun.supported_options()) > 0)
+
+@test
+fn test_assuming_one_character_per_flag_misreads_most_dictionaries() [io]
+    // The single most common way a Hunspell reader is wrong, and the
+    // failure is a word list quietly missing most of its inflections.
+    test.assert(list.len(spellhun.split_flags(SpellFlagChar, "AaBb")) == 4)
+    test.assert(list.len(spellhun.split_flags(SpellFlagLong, "AaBb")) == 2)
+    test.assert(list.len(spellhun.split_flags(SpellFlagNum, "1000,1001")) == 2)
+
+@test
+fn test_a_stem_expands_to_its_own_forms() [io]
+    let aff = "SET UTF-8\nSFX S Y 1\nSFX S   0     s          .\n"
+
+    match spellhun.parse_aff(aff)
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            match spellhun.parse_dic("2\nmember/S\nabsence\n", a)
+                Err(_) => test.assert(false)
+                Ok(ss) =>
+                    test.assert(list.len(ss) == 2)
+
+                    match spellhun.expand(ss, a)
+                        Err(_) => test.assert(false)
+                        Ok(ws) =>
+                            test.case("member, members and absence")
+                            test.assert(list.len(ws) == 3)
+
+                    match list.first(ss)
+                        None    => test.assert(false)
+                        Some(s) =>
+                            match spellhun.expand_stem(s, a)
+                                Ok(fs) => test.assert(list.len(fs) == 2)
+                                Err(_) => test.assert(false)
+
+            test.assert(spellhun.language_of(a, "en").tag == "en")
+            test.assert(list.len(spellhun.nosuggest_words([], a)) == 0)
+
+@test
+fn test_a_dic_with_no_aff_beside_it_is_a_normal_thing() [io]
+    // A project word list is often a bare `.dic`.
+    match spellhun.parse_dic("1\nnovo\n", spellhun.empty_aff())
+        Ok(ss) => test.assert(list.len(ss) == 1)
+        Err(_) => test.assert(false)

@@ -1,0 +1,405 @@
+// spelldict.nv — the dictionary, and the deletes index that is the
+// whole of SymSpell.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// **THIS MODULE IS `core`-SHAPED INSIDE A `host` PACKAGE and every row
+// in it is `[]`.**  A dictionary is a value built from lines the
+// caller already holds; nothing here opens a file.  `spellload` is the
+// `[fs]` half, and a consumer that embeds its word list, reads it over
+// a socket or takes it from a database never touches that module.
+//
+// WHAT SYMSPELL IS, in one paragraph, because the whole design follows
+// from it.  Norvig's spell checker generates every edit of the QUERY —
+// insertions, deletions, substitutions and transpositions — and looks
+// each up: at distance 2 over an alphabet of 26 that is about 114,000
+// candidates per word.  SymSpell generates only DELETIONS, on both
+// sides: the dictionary's deletes are computed once at build time, the
+// query's deletes at lookup, and a shared entry proves the two words
+// are within the distance.  Deletes alone suffice because an
+// insertion, a substitution and a transposition each become a deletion
+// when you look at the pair from the other side.  At distance 2 a
+// query produces a few hundred deletes instead of a hundred thousand,
+// and the lookup is a few hash probes.
+//
+// **AND THE COST IS THE INDEX, WHICH IS WHY `max_distance` IS A FIELD
+// OF THE DICTIONARY AND NOT AN ARGUMENT TO `lookup`.**  Every
+// dictionary word of length n contributes C(n,1) + C(n,2) + … + C(n,d)
+// delete variants, so the index grows with the distance the way a
+// binomial does and not the way a constant factor does.  Over the
+// 82,765-word English frequency list that is roughly:
+//
+//   distance 1 — about  0.6 million entries
+//   distance 2 — about  2.7 million entries
+//   distance 3 — about 15   million entries
+//
+// A caller that built at 2 and looks up at 3 does not get an error
+// from the algorithm: it gets FEWER SUGGESTIONS, because the
+// three-edit neighbours were never indexed — and a word with no
+// suggestion reads exactly like a word that is spelled correctly.
+// `spelllook.lookup` refuses a bound above `max_distance` for that
+// reason, and it is the one refusal this package exists to make.
+//
+// A PREFIX LENGTH BOUNDS THE EXPLOSION, and it is SymSpell's own
+// answer: deletes are generated from the first `prefix_length`
+// characters only (7 in the reference implementation), which keeps a
+// long word's contribution constant instead of binomial.  The cost is
+// stated rather than hidden: two words that differ only after the
+// prefix are not candidates for each other, so `hypothesises` and
+// `hypothesised` are found and `internationalisation` and
+// `internationalization` are not, at a prefix of 7.
+
+use std.list
+
+// How a word is normalised before it is indexed or looked up.
+//
+// A VALUE, and the package's whole notion of language: there is no
+// table of languages here and no per-language logic, because what
+// actually differs between languages in a SymSpell checker is the word
+// list and the case-folding rules, and both arrive as arguments.
+pub struct SpellLanguage
+    // The BCP 47 tag, for the caller's own bookkeeping and for
+    // `ucase`'s language-sensitive folding — `tr` folds `I`
+    // differently, which is the one case where a lowercase changes
+    // meaning.
+    tag: Str
+    // Fold case before indexing and before looking up.  On by default.
+    // `ucase.fold` rather than an ASCII lowercase, so `STRASSE` and
+    // `straße` are one entry.
+    fold_case: Bool
+    // Characters that are part of a word rather than between words.
+    // An apostrophe is inside `don't` in English and a hyphen is
+    // inside `well-known`; a checker that split on them reports two
+    // unknown words for one correct one.
+    word_chars: Str
+
+// English-shaped defaults: fold case, apostrophe and hyphen inside a
+// word.
+//
+// ```novo
+// use spelldict
+//
+// fn main() [io]
+//     println(spelldict.language("en").tag)
+//     // : en
+// ```
+pub fn language(tag: Str) -> SpellLanguage []
+    todo("spellcheck-nv.spelldict.language")
+
+// The same language with different word characters.
+//
+// ```novo
+// use spelldict
+//
+// fn main() [io]
+//     println(spelldict.with_word_chars(spelldict.language("en"), "'").word_chars)
+//     // : '
+// ```
+pub fn with_word_chars(l: SpellLanguage, chars: Str) -> SpellLanguage []
+    todo("spellcheck-nv.spelldict.with_word_chars")
+
+// The same language with case folding off.
+//
+// For a corpus where case is meaning — identifiers, part numbers,
+// chemical formulae — and where folding merges entries that should
+// stay apart.
+//
+// ```novo
+// use spelldict
+//
+// fn main() [io]
+//     println("${spelldict.case_sensitive(spelldict.language("en")).fold_case}")
+//     // : false
+// ```
+pub fn case_sensitive(l: SpellLanguage) -> SpellLanguage []
+    todo("spellcheck-nv.spelldict.case_sensitive")
+
+// How the deletes index is built.
+pub struct SpellParams
+    // **THE DISTANCE THE INDEX IS BUILT FOR.**  Every lookup bound is
+    // checked against it, because a larger bound silently finds fewer
+    // suggestions rather than failing.  2 is SymSpell's own default
+    // and is what a natural-language checker wants; 1 is right for a
+    // command-name corrector, where a two-edit suggestion is usually
+    // the wrong command.
+    max_distance: Int
+    // Deletes are generated from the first this-many characters.  7 is
+    // SymSpell's own.  Smaller is a smaller index and more missed
+    // suggestions among long words; `covers` is how a caller checks a
+    // pair.
+    prefix_length: Int
+    // Words shorter than this are indexed but generate no deletes,
+    // because every delete of a two-letter word matches half the
+    // alphabet.
+    min_word_length: Int
+
+// SymSpell's own numbers: distance 2, prefix 7.
+//
+// ```novo
+// use spelldict
+//
+// fn main() [io]
+//     println("${spelldict.default_params().max_distance}")
+//     // : 2
+// ```
+pub fn default_params() -> SpellParams []
+    todo("spellcheck-nv.spelldict.default_params")
+
+// Parameters of the caller's own.
+//
+// Refuses a distance outside 0 to 3: above 3 the deletes index is
+// larger than the corpus it indexes, and the module header has the
+// numbers.
+//
+// ```novo
+// use spelldict
+//
+// fn main() [io]
+//     match spelldict.params(5, 7, 1)
+//         Ok(_)  => println("accepted")
+//         Err(_) => println("a distance of 5 indexes more than it stores")
+//     // : a distance of 5 indexes more than it stores
+// ```
+pub fn params(max_distance: Int, prefix_length: Int,
+              min_word_length: Int) -> Result<SpellParams, SpellFault> []
+    todo("spellcheck-nv.spelldict.params")
+
+// One dictionary entry.
+pub struct SpellEntry
+    word: Str
+    // How often the word occurs in the corpus the list was counted
+    // over.  **NOT A RANK AND NOT A PROBABILITY**: a raw count, so two
+    // lists counted over different corpora cannot be merged by adding
+    // unless they were counted the same way.  `spellload`'s note says
+    // what the shipped lists use.
+    count: Int
+
+// An entry.
+//
+// ```novo
+// use spelldict
+//
+// fn main() [io]
+//     println("${spelldict.entry("the", 23135851162).count > 0}")
+//     // : true
+// ```
+pub fn entry(word: Str, count: Int) -> SpellEntry []
+    todo("spellcheck-nv.spelldict.entry")
+
+// A dictionary: the words, their counts, and the deletes index over
+// them.
+//
+// A VALUE.  Building one is the expensive part — seconds for a
+// hundred thousand words — and looking one up is microseconds, so a
+// program builds once and holds it.
+pub struct SpellDict
+    language: SpellLanguage
+    params: SpellParams
+    words: [Str]
+    counts: [Int]
+    // The deletes index: for each delete variant, the dictionary words
+    // that produce it.  Opaque — a caller that reached into it has
+    // coupled itself to a representation this module intends to
+    // change.
+    delete_keys: [Str]
+    delete_words: [[Int]]
+    // The largest word length indexed, which bounds how far a query's
+    // deletes are worth generating.
+    max_length: Int
+
+// An empty dictionary.
+//
+// ```novo
+// use spelldict
+//
+// fn main() [io]
+//     println("${spelldict.word_count(spelldict.empty(spelldict.language("en"), spelldict.default_params()))}")
+//     // : 0
+// ```
+pub fn empty(l: SpellLanguage, p: SpellParams) -> SpellDict []
+    todo("spellcheck-nv.spelldict.empty")
+
+// A dictionary from entries.
+//
+// The expensive call: it generates every delete variant of every word
+// up to `max_distance` within `prefix_length`.  Refuses an empty entry
+// list, because every lookup against an empty dictionary answers no
+// suggestions, which reads exactly like a correctly spelled document.
+//
+// ```novo
+// use spelldict
+//
+// fn build(es: [SpellEntry]) -> Bool
+//     match spelldict.of_entries(spelldict.language("en"),
+//                                spelldict.default_params(), es)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn of_entries(l: SpellLanguage, p: SpellParams,
+                  entries: [SpellEntry]) -> Result<SpellDict, SpellFault> []
+    todo("spellcheck-nv.spelldict.of_entries")
+
+// A dictionary from the text of a word list.
+//
+// The format the shipped lists use: one `word<space>count` per line,
+// `#` comments and blank lines ignored.  The separator is a parameter
+// because the Hunspell-adjacent lists use a tab and SymSpell's own use
+// a space.
+//
+// **THIS IS THE ENTRY POINT THAT KEEPS THE PACKAGE `[]`.**  A caller
+// with the text — embedded in the binary, read over a socket, taken
+// from a database row — never reaches `spellload` and never spends
+// `[fs]`.
+//
+// ```novo
+// use spelldict
+//
+// fn build(text: Str) -> Bool
+//     match spelldict.of_lines(spelldict.language("en"),
+//                              spelldict.default_params(), text, " ")
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn of_lines(l: SpellLanguage, p: SpellParams, text: Str,
+                separator: Str) -> Result<SpellDict, SpellFault> []
+    todo("spellcheck-nv.spelldict.of_lines")
+
+// A dictionary from words with no counts.
+//
+// Every word gets a frequency of 1, which makes ranking fall back to
+// edit distance alone and then to alphabetical order.  Honest for a
+// word list that has no counts — a Hunspell `.dic`, a glossary, a
+// project's own vocabulary — and the README says what it costs: two
+// suggestions at the same distance are then ordered arbitrarily rather
+// than by which is commoner.
+//
+// ```novo
+// use spelldict
+//
+// fn build(ws: [Str]) -> Bool
+//     match spelldict.of_words(spelldict.language("en"),
+//                              spelldict.default_params(), ws)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn of_words(l: SpellLanguage, p: SpellParams, words: [Str]) -> Result<SpellDict, SpellFault> []
+    todo("spellcheck-nv.spelldict.of_words")
+
+// The dictionary with one more word, reindexed.
+//
+// Cheap for one word and quadratic if a caller builds a dictionary
+// this way: `of_entries` is the bulk path and this is for a correction
+// a user accepted.
+//
+// ```novo
+// use spelldict
+//
+// fn learn(d: SpellDict, w: Str) -> Bool
+//     match spelldict.add(d, spelldict.entry(w, 1))
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn add(d: SpellDict, e: SpellEntry) -> Result<SpellDict, SpellFault> []
+    todo("spellcheck-nv.spelldict.add")
+
+// Whether the dictionary holds this word exactly.
+//
+// Folded by the language's own rule, so `The` is `the`.  The first
+// question a checker asks, and the one that answers for the
+// overwhelming majority of words in a document.
+//
+// ```novo
+// use spelldict
+//
+// fn known(d: SpellDict, w: Str) -> Bool
+//     spelldict.has(d, w)
+// ```
+pub fn has(d: SpellDict, word: Str) -> Bool []
+    todo("spellcheck-nv.spelldict.has")
+
+// A word's frequency, or 0 when it is not in the dictionary.
+//
+// ```novo
+// use spelldict
+//
+// fn how_common(d: SpellDict, w: Str) -> Int
+//     spelldict.frequency(d, w)
+// ```
+pub fn frequency(d: SpellDict, word: Str) -> Int []
+    todo("spellcheck-nv.spelldict.frequency")
+
+// How many words the dictionary holds.
+//
+// ```novo
+// use spelldict
+//
+// fn n(d: SpellDict) -> Int
+//     spelldict.word_count(d)
+// ```
+pub fn word_count(d: SpellDict) -> Int []
+    todo("spellcheck-nv.spelldict.word_count")
+
+// How many delete variants the index holds.
+//
+// **PUBLISHED BECAUSE IT IS THE NUMBER A CALLER HAS TO SEE BEFORE
+// CHOOSING A DISTANCE.**  The module header's estimates are for one
+// word list; a caller with their own corpus measures it here rather
+// than trusting a paragraph, and the ratio between distance 2 and 3 on
+// their own data is what decides.
+//
+// ```novo
+// use spelldict
+//
+// fn cost(d: SpellDict) -> Int
+//     spelldict.index_size(d)
+// ```
+pub fn index_size(d: SpellDict) -> Int []
+    todo("spellcheck-nv.spelldict.index_size")
+
+// The word as the dictionary stores it, folded by the language's rule.
+//
+// Published so a caller can key its own cache the same way the
+// dictionary does, and so a test can assert the folding without
+// building an index.
+//
+// ```novo
+// use spelldict
+// use udata
+//
+// fn key(d: SpellDict, u: UniData, w: Str) -> Str
+//     spelldict.normalize(d, u, w)
+// ```
+pub fn normalize(d: SpellDict, u: UniData, word: Str) -> Str []
+    todo("spellcheck-nv.spelldict.normalize")
+
+// Whether two words could be candidates for each other under this
+// dictionary's prefix length.
+//
+// The cost of `prefix_length` made checkable.  At the default of 7,
+// `internationalisation` and `internationalization` differ only after
+// the prefix and are NOT candidates — this is the call that says so,
+// rather than a caller discovering it from a missing suggestion.
+//
+// ```novo
+// use spelldict
+//
+// fn reachable(d: SpellDict, a: Str, b: Str) -> Bool
+//     spelldict.covers(d, a, b)
+// ```
+pub fn covers(d: SpellDict, a: Str, b: Str) -> Bool []
+    todo("spellcheck-nv.spelldict.covers")
+
+// The delete variants of a word, as the index generates them.
+//
+// Published because it is the algorithm, and an implementation whose
+// deletes a test cannot see is one whose index nobody can check.  A
+// caller does not need this.
+//
+// ```novo
+// use spelldict
+//
+// fn variants(p: SpellParams, w: Str) -> Int
+//     list.len(spelldict.deletes(p, w))
+// ```
+pub fn deletes(p: SpellParams, word: Str) -> [Str] []
+    todo("spellcheck-nv.spelldict.deletes")

@@ -1,0 +1,258 @@
+// spellseg.nv — compound words, and text with the spaces missing.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// `core`-shaped inside a `host` package: every row here is `[]`.
+//
+// TWO DIFFERENT PROBLEMS THAT LOOK LIKE ONE, and separating them is
+// this module's whole job:
+//
+//   A COMPOUND WITH THE SPACES IN THE WRONG PLACES.  `whereis th
+//   elove` is three tokens, none of them a word, and the correction is
+//   `where is the love` — which no per-word lookup can reach, because
+//   correcting `elove` in isolation gives `alove` or `glove` and
+//   correcting `th` gives `the`, and the two are wrong together.
+//   `correct_compound` is SymSpell's `LookupCompound`: it corrects
+//   each token, and where a token has no good suggestion it tries
+//   SPLITTING it and joining the halves to their neighbours.
+//
+//   TEXT WITH NO SPACES AT ALL.  `thequickbrownfox`, a hashtag, a
+//   concatenated identifier, a URL path segment, a language that does
+//   not write spaces.  `segment` is SymSpell's `WordSegmentation`: a
+//   dynamic program over the string that picks the split maximising
+//   the product of the parts' probabilities.
+//
+// **AND THE COST FUNCTION IS WHERE EVERY NAIVE SEGMENTER GOES WRONG.**
+// Maximising the NUMBER of dictionary words found splits `whereas`
+// into `where` + `as`; maximising the LENGTH of the longest word is
+// greedy and gets `together` from `to` + `get` + `her` wrong in the
+// other direction.  What works is the product of the parts' word
+// probabilities — equivalently the sum of their logarithms — which
+// penalises a split into many rare words and prefers one common word
+// over two.  `spellseg` does the second, the logarithms are why
+// `SpellSegment` carries a `log_probability` rather than a count, and
+// `naive_word_count` is published as the WRONG answer a test asserts
+// against.
+//
+// THE BIGRAM DICTIONARY IS OPTIONAL AND MAKES THE DIFFERENCE ON REAL
+// TEXT.  Unigram probabilities alone cannot tell `in put` from
+// `input`; the bigram count for `in put` is tiny and for the unigram
+// `input` is large, and that comparison is what fixes it.  The shipped
+// bigram list is five megabytes, so it is a separate value a caller
+// loads or does not — and the README says what is lost by not.
+
+use std.list
+
+// One part of a segmentation.
+pub struct SpellSegment
+    word: Str
+    // The corrected form, when the segmenter also corrected it.  Equal
+    // to `word` when it did not.
+    corrected: Str
+    // The natural logarithm of the word's probability.  A LOGARITHM
+    // and not a count, because the score of a whole segmentation is
+    // the product of its parts' probabilities and a product of a dozen
+    // numbers each around 1e-5 underflows a float; a sum of logarithms
+    // does not.
+    log_probability: Float
+
+// A whole segmentation.
+pub struct SpellSegmentation
+    parts: [SpellSegment]
+    // The parts joined by single spaces — what a caller shows.
+    text: Str
+    // The sum of the parts' log probabilities.  Comparable between
+    // segmentations of the SAME input and meaningless between
+    // different ones, which is why it is not called a score.
+    log_probability: Float
+    // How many parts were not in the dictionary at all.  The honest
+    // measure of whether a segmentation worked: a segmentation of
+    // random characters has a best answer too.
+    unknown_parts: Int
+
+// Split a string with no spaces into words.
+//
+// `max_part_length` bounds the dynamic program's inner loop; SymSpell
+// uses the dictionary's longest word, which `SpellDict.max_length` is.
+//
+// ```novo
+// use spellseg
+// use spelldict
+//
+// fn split(d: SpellDict, text: Str) -> Bool
+//     match spellseg.segment(d, text, 24)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn segment(d: SpellDict, text: Str,
+               max_part_length: Int) -> Result<SpellSegmentation, SpellFault> []
+    todo("spellcheck-nv.spellseg.segment")
+
+// The same, using a bigram dictionary as well.
+//
+// The difference on real text: unigram probabilities alone cannot tell
+// `in put` from `input`, and a bigram count for the pair can.
+//
+// ```novo
+// use spellseg
+//
+// fn split(d: SpellDict, b: SpellBigrams, text: Str) -> Bool
+//     match spellseg.segment_with(d, b, text, 24)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn segment_with(d: SpellDict, b: SpellBigrams, text: Str,
+                    max_part_length: Int) -> Result<SpellSegmentation, SpellFault> []
+    todo("spellcheck-nv.spellseg.segment_with")
+
+// A word-pair frequency list.
+//
+// Separate from `SpellDict` because it is five megabytes against the
+// unigram list's six hundred kilobytes, and because a caller that does
+// not segment never wants it.
+pub struct SpellBigrams
+    pairs: [Str]
+    counts: [Int]
+    total: Int
+
+// An empty bigram dictionary.
+//
+// Every lookup answers zero, which makes `segment_with` behave exactly
+// like `segment`.  The honest default rather than a refusal.
+//
+// ```novo
+// use spellseg
+//
+// fn main() [io]
+//     println("${spellseg.no_bigrams().total}")
+//     // : 0
+// ```
+pub fn no_bigrams() -> SpellBigrams []
+    todo("spellcheck-nv.spellseg.no_bigrams")
+
+// A bigram dictionary from the text of a word-pair list.
+//
+// The format the shipped list uses: `word1 word2<separator>count` per
+// line.  `[]` — the caller supplies the text, and `spellload` is the
+// `[fs]` half.
+//
+// ```novo
+// use spellseg
+//
+// fn build(text: Str) -> Bool
+//     match spellseg.bigrams_of_lines(text, " ")
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn bigrams_of_lines(text: Str, separator: Str) -> Result<SpellBigrams, SpellFault> []
+    todo("spellcheck-nv.spellseg.bigrams_of_lines")
+
+// A pair's count, or 0.
+//
+// ```novo
+// use spellseg
+//
+// fn seen(b: SpellBigrams, a: Str, c: Str) -> Int
+//     spellseg.bigram_count(b, a, c)
+// ```
+pub fn bigram_count(b: SpellBigrams, first: Str, second: Str) -> Int []
+    todo("spellcheck-nv.spellseg.bigram_count")
+
+// Correct a phrase whose words may also be split or joined wrongly.
+//
+// SymSpell's `LookupCompound`.  Corrects each token; where a token has
+// no suggestion within the bound, tries splitting it and joining the
+// halves to their neighbours — which is what reaches `where is the
+// love` from `whereis th elove` and what no per-word lookup can.
+//
+// ```novo
+// use spellseg
+// use spelldict
+//
+// fn fix(d: SpellDict, text: Str) -> Bool
+//     match spellseg.correct_compound(d, text, 2)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn correct_compound(d: SpellDict, text: Str,
+                        max_distance: Int) -> Result<SpellSegmentation, SpellFault> []
+    todo("spellcheck-nv.spellseg.correct_compound")
+
+// The same, with a user dictionary overlaid.
+//
+// ```novo
+// use spellseg
+//
+// fn fix(d: SpellDict, u: SpellUserDict, text: Str) -> Bool
+//     match spellseg.correct_compound_with(d, u, text, 2)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn correct_compound_with(d: SpellDict, u: SpellUserDict, text: Str,
+                             max_distance: Int) -> Result<SpellSegmentation, SpellFault> []
+    todo("spellcheck-nv.spellseg.correct_compound_with")
+
+// A word's log probability under the dictionary.
+//
+// `ln(count / total)`, with an unseen word getting the probability of
+// a word seen once — which is a crude smoothing, is stated as crude,
+// and is what the reference implementation does.  Published because it
+// is the segmenter's cost function and a test that could not see it
+// could only assert whole segmentations.
+//
+// ```novo
+// use spellseg
+//
+// fn how_likely(d: SpellDict, w: Str) -> Float
+//     spellseg.log_probability(d, w)
+// ```
+pub fn log_probability(d: SpellDict, word: Str) -> Float []
+    todo("spellcheck-nv.spellseg.log_probability")
+
+// The segmentation a naive "most dictionary words" rule would give.
+//
+// **PUBLISHED AS THE WRONG ANSWER**, so `tests/spellseg_tests.nv` can
+// assert that this and the real one differ on the cases the module
+// header names — `whereas` into `where` + `as`, `together` into `to` +
+// `get` + `her`.  A cost function is only defensible against the ones
+// it beats, and a package that argued for its choice in prose alone
+// would have no way to notice if an implementation silently used the
+// other.
+//
+// ```novo
+// use spellseg
+//
+// fn wrong(d: SpellDict, text: Str) -> Bool
+//     match spellseg.naive_word_count(d, text, 24)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn naive_word_count(d: SpellDict, text: Str,
+                        max_part_length: Int) -> Result<SpellSegmentation, SpellFault> []
+    todo("spellcheck-nv.spellseg.naive_word_count")
+
+// Whether a segmentation is worth showing.
+//
+// A segmentation of random characters has a best answer too, and it
+// will be a list of one-letter words.  True when every part is known
+// and the mean part length is above the threshold.
+//
+// ```novo
+// use spellseg
+//
+// fn worth_it(s: SpellSegmentation) -> Bool
+//     spellseg.is_plausible(s, 2.5)
+// ```
+pub fn is_plausible(s: SpellSegmentation, min_mean_length: Float) -> Bool []
+    todo("spellcheck-nv.spellseg.is_plausible")
+
+// The parts joined by single spaces.
+//
+// ```novo
+// use spellseg
+//
+// fn shown(s: SpellSegmentation) -> Str
+//     spellseg.joined(s)
+// ```
+pub fn joined(s: SpellSegmentation) -> Str []
+    todo("spellcheck-nv.spellseg.joined")

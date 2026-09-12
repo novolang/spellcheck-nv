@@ -1,0 +1,298 @@
+// spellhun.nv — the Hunspell `.dic` / `.aff` reader, scoped.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// `core`-shaped inside a `host` package: every row here is `[]`.  Both
+// files arrive as text; `spellload` is the `[fs]` half.
+//
+// WHY READ HUNSPELL AT ALL, given that SymSpell wants a frequency
+// list.  Because the word lists that exist are Hunspell's: every
+// operating system, browser and office suite ships them, they are
+// maintained per language by people who speak it, and the licences
+// (LGPL, MPL, BSD depending on the language) permit redistribution.
+// A SymSpell frequency list exists for English and a handful of
+// others; a Hunspell dictionary exists for about a hundred languages.
+// `expand` is the bridge: it turns a `.dic` plus an `.aff` into the
+// word list `spelldict.of_words` takes.
+//
+// **AND THE SCOPE IS NAMED RATHER THAN DISCOVERED.**  Hunspell's
+// `.aff` format has some seventy options, and most of them describe
+// behaviour a checker does at LOOKUP time — compounding rules,
+// phonetic suggestion, morphological analysis, two-fold affix
+// stripping.  This package does none of that: it expands the affix
+// rules into a flat word list once, and everything after that is
+// SymSpell.  So the reader implements exactly the options that produce
+// WORDS, refuses every other one by name, and the README has the
+// table.
+//
+// WHAT IS READ:
+//
+//   `SET` — the encoding.  UTF-8 and ISO8859-1; anything else is
+//   `SpellBadEncoding` rather than mojibake.
+//   `FLAG` — how flags are spelled: single characters, `long` pairs,
+//   `num` decimals, `UTF-8`.  A reader that assumed single characters
+//   misreads every German and Hungarian dictionary.
+//   `PFX` / `SFX` — the prefix and suffix rules, with their strip,
+//   append and condition, and the cross-product flag.
+//   `TRY` — the character order suggestion uses.  Read and CARRIED,
+//   not used: SymSpell's deletes index does not need it, and dropping
+//   it silently would lose the one piece of per-language knowledge in
+//   the file.
+//   `NOSUGGEST` — words that are in the dictionary and must never be
+//   suggested.  Read, because it is exactly `SpellUserDict.forbidden`.
+//   `WORDCHARS` — the characters inside a word, which becomes
+//   `SpellLanguage.word_chars`.
+//   `ICONV` / `OCONV` — input and output conversion pairs, applied at
+//   expansion.
+//
+// WHAT IS REFUSED BY NAME, each because it is a lookup-time behaviour
+// this package does not have: `COMPOUNDRULE` and the whole compound
+// family, `PHONE`, `REP`, `MAP`, `BREAK`, `CHECKCOMPOUND*`, `AM` and
+// the morphological fields, `COMPLEXPREFIXES`.  A `.dic` that needs
+// any of them produces a word list that is missing its compounds, and
+// a silent partial expansion is worse than a refusal that names the
+// option.
+//
+// AND A HUNSPELL DICTIONARY HAS NO FREQUENCIES.  `expand` answers
+// words, `spelldict.of_words` gives every one a count of 1, and the
+// ranking then falls back to edit distance alone — which is a real
+// quality loss and is the reason the English frequency list is still
+// preferred where one exists.
+
+use std.list
+
+// How flags are spelled in a `.aff`.
+pub enum SpellFlagKind
+    // One character per flag.  The default, and wrong for any language
+    // with more than about sixty affix rules.
+    SpellFlagChar
+    // Two characters per flag.
+    SpellFlagLong
+    // Comma-separated decimal numbers.
+    SpellFlagNum
+    // One Unicode character per flag.
+    SpellFlagUtf8
+
+// One affix rule.
+pub struct SpellAffix
+    // The flag the `.dic` names this rule by.
+    flag: Str
+    // True for a prefix, false for a suffix.
+    prefix: Bool
+    // Whether this affix may combine with one of the other kind.  The
+    // `Y` or `N` on the rule's header line, and the thing a reader
+    // that ignored it gets wrong: `unreachable` needs a prefix and a
+    // suffix on one stem.
+    cross_product: Bool
+    // What to remove from the stem before appending, or empty.
+    strip: Str
+    // What to append.
+    append: Str
+    // The stem must match this to be eligible — a character class in
+    // the `.aff`'s own tiny pattern language, or `.` for any.
+    condition: Str
+
+// What a `.aff` file said.
+pub struct SpellAff
+    encoding: Str
+    flag_kind: SpellFlagKind
+    affixes: [SpellAffix]
+    // The `TRY` string: the characters suggestion should try, in the
+    // order the language's speakers make mistakes in.  Carried rather
+    // than used, so it is not lost.
+    try_chars: Str
+    // The `WORDCHARS` string.
+    word_chars: Str
+    // Flags marking words that must never be suggested.
+    nosuggest_flags: [Str]
+    // `ICONV` pairs, applied to input before matching.
+    iconv: [Str]
+    // `OCONV` pairs, applied to output.
+    oconv: [Str]
+
+// Parse a `.aff`.
+//
+// Refuses every option outside the scope the module header names, with
+// the LINE and the option's own word, so the refusal and the README's
+// table agree.
+//
+// ```novo
+// use spellhun
+//
+// fn read(text: Str) -> Bool
+//     match spellhun.parse_aff(text)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn parse_aff(text: Str) -> Result<SpellAff, SpellFault> []
+    todo("spellcheck-nv.spellhun.parse_aff")
+
+// An empty `.aff`: no affixes, single-character flags, UTF-8.
+//
+// What a `.dic` with no `.aff` beside it is read against, and there
+// are plenty of those — a project word list is often a bare `.dic`.
+//
+// ```novo
+// use spellhun
+//
+// fn main() [io]
+//     println("${list.len(spellhun.empty_aff().affixes)}")
+//     // : 0
+// ```
+pub fn empty_aff() -> SpellAff []
+    todo("spellcheck-nv.spellhun.empty_aff")
+
+// One `.dic` entry: a stem and the flags that apply to it.
+pub struct SpellStem
+    word: Str
+    flags: [Str]
+
+// Parse a `.dic`.
+//
+// The first line is a count this reader reads and does not trust —
+// plenty of shipped dictionaries disagree with their own first line —
+// and a mismatch is not an error.
+//
+// ```novo
+// use spellhun
+//
+// fn read(text: Str, a: SpellAff) -> Bool
+//     match spellhun.parse_dic(text, a)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn parse_dic(text: Str, a: SpellAff) -> Result<[SpellStem], SpellFault> []
+    todo("spellcheck-nv.spellhun.parse_dic")
+
+// Expand stems and affixes into a flat word list.
+//
+// **THE BRIDGE THIS MODULE EXISTS FOR.**  What comes out is what
+// `spelldict.of_words` takes, so a Hunspell dictionary becomes a
+// SymSpell index in two calls.
+//
+// The expansion is ONE-FOLD plus cross-products: a stem, each of its
+// prefixes, each of its suffixes, and each prefix-suffix pair whose
+// rules both allow it.  Hunspell's two-fold suffix stripping is out of
+// scope and refused at `parse_aff` by the options that need it, so an
+// expansion is never silently short.
+//
+// ```novo
+// use spellhun
+//
+// fn words(ss: [SpellStem], a: SpellAff) -> Bool
+//     match spellhun.expand(ss, a)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn expand(stems: [SpellStem], a: SpellAff) -> Result<[Str], SpellFault> []
+    todo("spellcheck-nv.spellhun.expand")
+
+// The words one stem expands to, including the stem itself.
+//
+// Published because `expand` over a hundred thousand stems is one
+// number and this is the call a person debugging a missing word
+// actually needs.
+//
+// ```novo
+// use spellhun
+//
+// fn forms(s: SpellStem, a: SpellAff) -> Bool
+//     match spellhun.expand_stem(s, a)
+//         Ok(_)  => true
+//         Err(_) => false
+// ```
+pub fn expand_stem(s: SpellStem, a: SpellAff) -> Result<[Str], SpellFault> []
+    todo("spellcheck-nv.spellhun.expand_stem")
+
+// The words a `.dic` marks as never to be suggested.
+//
+// Exactly `SpellUserDict.forbidden`, which is why the two exist:
+// Hunspell has this concept and most SymSpell ports drop it, so a
+// dictionary that deliberately carried a spelling as recognised-but-
+// not-offered has that intent thrown away.
+//
+// ```novo
+// use spellhun
+//
+// fn banned(ss: [SpellStem], a: SpellAff) -> Int
+//     list.len(spellhun.nosuggest_words(ss, a))
+// ```
+pub fn nosuggest_words(stems: [SpellStem], a: SpellAff) -> [Str] []
+    todo("spellcheck-nv.spellhun.nosuggest_words")
+
+// The language value a `.aff` implies.
+//
+// `WORDCHARS` becomes `word_chars`, and the tag comes from the caller
+// because a `.aff` does not carry one — the language is in the
+// filename, which this package does not read.
+//
+// ```novo
+// use spellhun
+// use spelldict
+//
+// fn lang(a: SpellAff) -> Str
+//     spellhun.language_of(a, "en").tag
+// ```
+pub fn language_of(a: SpellAff, tag: Str) -> SpellLanguage []
+    todo("spellcheck-nv.spellhun.language_of")
+
+// Whether a `.aff` option is one this reader implements.
+//
+// Published so a caller can check a dictionary before committing to
+// it, and so the README's table is generated from the same list the
+// parser refuses by.
+//
+// ```novo
+// use spellhun
+//
+// fn main() [io]
+//     println("${spellhun.supports("SFX")}")
+//     // : true
+// ```
+pub fn supports(option: Str) -> Bool []
+    todo("spellcheck-nv.spellhun.supports")
+
+// Every `.aff` option this reader implements.
+//
+// ```novo
+// use spellhun
+//
+// fn main() [io]
+//     println("${list.len(spellhun.supported_options()) > 0}")
+//     // : true
+// ```
+pub fn supported_options() -> [Str] []
+    todo("spellcheck-nv.spellhun.supported_options")
+
+// Which options a `.aff` uses that this reader does not implement.
+//
+// A LIST rather than a first refusal, because a person deciding
+// whether a dictionary is usable wants all of them at once — and
+// because `parse_aff` refusing on the first one makes that a loop of
+// edits.
+//
+// ```novo
+// use spellhun
+//
+// fn gaps(text: Str) -> Int
+//     list.len(spellhun.unsupported_in(text))
+// ```
+pub fn unsupported_in(text: Str) -> [Str] []
+    todo("spellcheck-nv.spellhun.unsupported_in")
+
+// How a flag string is split, given the `.aff`'s `FLAG` setting.
+//
+// Published because it is the single most common way a Hunspell reader
+// is wrong: assuming one character per flag misreads every dictionary
+// with more than sixty affix rules, and the failure is a word list
+// that is quietly missing most of its inflections.
+//
+// ```novo
+// use spellhun
+//
+// fn main() [io]
+//     println("${list.len(spellhun.split_flags(SpellFlagLong, "AaBb"))}")
+//     // : 2
+// ```
+pub fn split_flags(k: SpellFlagKind, text: Str) -> [Str] []
+    todo("spellcheck-nv.spellhun.split_flags")

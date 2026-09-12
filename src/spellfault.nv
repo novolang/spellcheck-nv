@@ -1,0 +1,105 @@
+// spellfault.nv — why a dictionary could not be built or a lookup
+// could not be answered.
+//
+// Every body here is a `todo()`; the signatures are the design.
+//
+// `[]` throughout.
+//
+// THE LIST IS SHORT ON PURPOSE.  A spell checker's ordinary answer is
+// "here are some suggestions, possibly none" — an unknown word is not
+// an error, and a word with no suggestion within the bound is not
+// either.  What IS an error is a caller asking for something the
+// dictionary cannot give, and the first variant is the one this
+// package exists to make impossible to get wrong.
+
+// Why a dictionary could not be built or a lookup could not be
+// answered.
+pub enum SpellFault
+    // **A LOOKUP BOUND ABOVE THE DICTIONARY'S OWN.**  The deletes
+    // index IS the dictionary's deletes at one distance, and asking
+    // for more does not fail on its own — it silently finds fewer
+    // suggestions, so a word three edits away is reported as having no
+    // correction at all.  Refused, naming both numbers.
+    SpellBoundTooLarge(want: Int, built: Int)
+    // A maximum edit distance outside 0 to 3.  Above 3 the deletes
+    // index is larger than the corpus it indexes; the README has the
+    // numbers.
+    SpellBadDistance(want: Int)
+    // A word list line that is not `word<separator>count`.  Names the
+    // line, because a word list is a text file somebody edited.
+    SpellBadEntry(line: Int, text: Str)
+    // A frequency that is not a positive integer.  Zero is refused as
+    // well as negative: a zero-frequency entry sorts below every other
+    // suggestion and can never be chosen, so it is a word somebody
+    // meant to include and did not.
+    SpellBadFrequency(word: Str, text: Str)
+    // A `.aff` file line this reader does not implement.  Carries the
+    // flag so the README's scope table and the refusal agree.
+    SpellUnsupportedAffix(line: Int, flag: Str)
+    // A `.dic` entry naming an affix flag the `.aff` did not define.
+    SpellUnknownFlag(word: Str, flag: Str)
+    // A `.aff` whose `SET` names an encoding this package does not
+    // decode.  Only UTF-8 and ISO8859-1 are read; the rest are named
+    // rather than mojibake.
+    SpellBadEncoding(name: Str)
+    // A file operation failed.
+    SpellIoFailed(path: Str, message: Str)
+    // A dictionary with no entries.  Its own variant because every
+    // lookup against one answers no suggestions, which reads exactly
+    // like a correctly spelled document.
+    SpellEmptyDictionary
+
+// Whether the fault is in the caller's own request rather than in the
+// data.
+//
+// ```novo
+// use spellfault
+//
+// fn main() [io]
+//     println("${spellfault.is_caller_error(SpellBoundTooLarge(3, 2))}")
+//     // : true
+// ```
+pub fn is_caller_error(f: SpellFault) -> Bool []
+    todo("spellcheck-nv.spellfault.is_caller_error")
+
+// The line of the input a fault names, or -1.
+//
+// A word list and a `.aff` are text files somebody edited, so a
+// refusal without a line number is one a person has to bisect.
+//
+// ```novo
+// use spellfault
+//
+// fn main() [io]
+//     println("${spellfault.line_of(SpellBadEntry(7, "oops"))}")
+//     // : 7
+// ```
+pub fn line_of(f: SpellFault) -> Int []
+    todo("spellcheck-nv.spellfault.line_of")
+
+// The rule every `SpellFault` is printed by: name what was asked for
+// and what the data can give.
+//
+// `Result<T, E>` requires `E: Error` (SPEC § 3.4), so this impl is what
+// makes every fallible signature in the package spellable.  It carries
+// a body on an interface release because a panic reporting a fault
+// through a `todo()` would print the wrong sentence.
+//
+// ```novo ignore
+// use spellfault
+//
+// fn why(f: SpellFault) -> Str
+//     f.message()
+// ```
+impl Error for SpellFault
+    fn message(self) -> Str
+        match self
+            SpellBoundTooLarge(want, built)   => "a bound of ${want} against an index built for ${built}"
+            SpellBadDistance(want)            => "a maximum distance of ${want} is outside 0 to 3"
+            SpellBadEntry(line, text)         => "line ${line} is not a word and a count: ${text}"
+            SpellBadFrequency(word, text)     => "${word} has the frequency ${text}, which is not a positive integer"
+            SpellUnsupportedAffix(line, flag) => "line ${line}: the affix option ${flag} is not implemented"
+            SpellUnknownFlag(word, flag)      => "${word} names the flag ${flag}, which the .aff does not define"
+            SpellBadEncoding(name)            => "${name} is not an encoding this package decodes"
+            SpellIoFailed(path, why)          => "${path}: ${why}"
+            SpellEmptyDictionary              => "the dictionary has no entries, so every word looks correct"
