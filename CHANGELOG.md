@@ -5,6 +5,10 @@ All notable changes to spellcheck-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.0.2 — 2026-09-15
+
+README rewritten to the package README style guide (docs/writing-a-readme.md); no change to the interface.
+
 ## 0.0.1 — 2026-09-12
 
 The **interface**: every signature and every effect row, and no bodies.
@@ -74,3 +78,22 @@ The **interface**: every signature and every effect row, and no bodies.
   the manifest says why.
 - **Two `core` dependencies**: fuzzy-nv and unicode-nv.
 - **No device claim.**  The package is `host`.
+
+### Design notes
+
+`layer = "core"` with `host_modules = ["spellload"]` was considered and
+rejected. The narrower declaration is for a package whose subject is
+the pure half. This package's subject is checking spelling on a machine
+that has a dictionary on it, and a `core` package with a host module
+advertises something a `core` consumer cannot use for the ordinary
+case. The README's module table carries the same information without
+the misleading declaration.
+
+Why read Hunspell at all, given that SymSpell wants a frequency list: a
+SymSpell frequency list exists for English and a handful of other
+languages, and a Hunspell dictionary exists for about a hundred. Every
+operating system, browser and office suite ships them, maintained per
+language by people who speak it. The cost is that an expanded Hunspell
+word list has no frequencies, so ranking falls back to edit distance
+alone, which is why the English frequency list is still preferred where
+one exists.

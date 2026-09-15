@@ -1,283 +1,357 @@
 # spellcheck-nv
 
-**Status: NOT IMPLEMENTED — interface only.**
+A spell checker decides whether a word is in a dictionary and, when it
+is not, offers the dictionary words closest to it. This package
+implements [SymSpell](https://github.com/wolfgarbe/SymSpell), Wolf
+Garbe's symmetric delete algorithm, together with word segmentation, a
+reader for [Hunspell](https://github.com/hunspell/hunspell) dictionary
+files, and a user dictionary that overlays the base one. It is built on
+[fuzzy-nv](https://novo-lang.org/packages/fuzzy-nv) and
+[unicode-nv](https://novo-lang.org/packages/unicode-nv).
 
-Every public function below is published with its signature and its
-effect row, and every body is `todo()`.  Installing this package works;
-calling it panics with `not implemented`.
+**Status: NOT IMPLEMENTED — interface only.** Every function is declared
+with its full signature, but every body is a `todo()` that panics when
+called. The package is published so its design can be reviewed and
+depended on before it is implemented. Version 0.1.0 will be the first
+working release.
 
-## What this is
+## What it is
 
-SymSpell over a dictionary the caller loads: the deletes index built
-once at a fixed edit distance, lookup ranked by distance then
-frequency, compound-word and no-space segmentation, a scoped Hunspell
-`.dic`/`.aff` reader, and a user dictionary that overlays.
+The **edit distance** between two words is how many single-character
+insertions, deletions, substitutions and adjacent transpositions turn
+one into the other. A spell checker suggests the dictionary words
+within a small distance of what was typed.
 
-**Every lookup is `[]`.**  Only reading a word list off disk is `[fs]`,
-and a caller that has its list some other way never reaches that
-module.
+The naive way to find them, Peter Norvig's, is to generate every
+possible edit of the query and look each one up. At distance 2 over the
+English alphabet that is about 114 000 candidates for one word.
 
-## Adding it, and checking it
+**SymSpell** generates only **deletes**, and on both sides. The
+dictionary's deletes are computed once when the index is built, and the
+query's are computed at lookup. A delete string that both produce
+proves the two words are within the distance. Deletes alone suffice
+because an insertion, a substitution and a transposition each look like
+a deletion from the other side. A query then produces a few hundred
+strings rather than a hundred thousand.
 
-```bash
-novo pkg add spellcheck-nv    # into your novo.toml
-novo pkg build                # type- and effect-check the package
-novo test --isolate tests/spelllook_tests.nv
+The cost is the **deletes index**, and it grows binomially with the
+distance the index is built for. Because the index is built once, that
+distance is a property of the dictionary rather than an argument to a
+lookup.
+
+A **prefix length** bounds that growth. Deletes are generated from the
+first few characters of a word only, so a long word contributes a
+constant number of entries rather than a binomial one.
+
+**Frequency** is how often a word occurs in a reference corpus.
+Suggestions are ranked by distance first and frequency second.
+
+**Segmentation** is deciding where the word boundaries are in text that
+has them wrong or has none at all. A **bigram** count is how often two
+particular words occur next to each other, and it is what tells `input`
+from `in put`.
+
+A **Hunspell dictionary** is two files. The `.dic` file lists stems,
+each tagged with **affix flags**. The `.aff` file defines what those
+flags do: which prefixes and suffixes they add. Expanding the two
+produces a flat word list.
+
+## Install
+
+```
+novo pkg add spellcheck-nv
 ```
 
-`novo test` is red today and that is the point of the release: every
-assertion fails with `not implemented: spellcheck-nv.<module>.<fn>`.
-They turn green one at a time as bodies land.
-
-## The one example that will work
+## Example
 
 ```novo
 use std.list
 use spelldict
-use spellfault
 use spelllook
 
-// Correct one word.  No effect row at all — the dictionary is a value
-// the caller already holds.
-fn suggest(d: SpellDict, word: Str) -> Result<Str, SpellFault>
-    let ss = spelllook.lookup(d, word, d.params.max_distance, SpellTop)!
-    match list.first(ss)
-        Some(s) => Ok(s.word)
-        None    => Ok(word)
+fn main() [io]
+    // A word list with counts, one `word count` line each. A real
+    // program reads the frequency list off disk with `spellload`.
+    let lines = "the 23135851162\nthere 1193962\nthree 1140406\n"
+
+    // Building the dictionary also builds the deletes index, at the
+    // maximum edit distance the parameters name.
+    match spelldict.of_lines(spelldict.language("en"),
+                             spelldict.default_params(), lines, " ")
+        Err(f) => println(f.message())
+        Ok(d)  =>
+            // Look up a misspelling. The bound may not exceed the
+            // distance the index was built at.
+            match spelllook.lookup(d, "hte", d.params.max_distance, SpellTop)
+                Err(f) => println(f.message())
+                Ok(ss) =>
+                    // An empty list means no suggestion within the
+                    // bound, which is not an error.
+                    match list.first(ss)
+                        None    => println("no suggestion")
+                        Some(s) => println(s.word)
 ```
 
-Building the dictionary is where `[fs]` appears, once:
+Build and test with `novo pkg build` and `novo test`. Today `novo test`
+fails on purpose: every test reaches a
+`not implemented: spellcheck-nv.<module>.<fn>` panic. The tests are the
+specification the implementation will have to satisfy.
 
-```novo ignore
-let d = spellload.dictionary(spelldict.language("en"),
-                             spelldict.default_params(),
-                             "frequency_dictionary_en_82_765.txt", " ")!
+## What the package contains
+
+| Module | Contents | Effects |
+| --- | --- | --- |
+| `spellfault` | Every reason a call could not be answered, as a value. | none |
+| `spelldict` | The language settings, the parameters, the dictionary and its deletes index. | none |
+| `spelllook` | Lookup, the user dictionary overlay, re-ranking, and the real edit distance. | none |
+| `spellseg` | Segmenting text with no spaces, correcting text whose spaces are wrong, and the bigram table. | none |
+| `spellhun` | The Hunspell `.aff` and `.dic` readers, and the affix expansion. | none |
+| `spellload` | Reading a word list, a bigram file, a Hunspell pair or a user dictionary off disk. | `[fs]` |
+
+Everything a program does at run time performs nothing. The only
+function in this package that touches a file is in `spellload`, and a
+caller that embeds its word list, reads it over a socket or takes it
+from a database calls `spelldict.of_lines` and never reaches that
+module.
+
+## How to choose an entry point
+
+**`spelldict.of_lines` builds a dictionary from `word count` text.**
+`of_words` builds one from a list with no counts, `of_entries` from
+values, and `empty` from nothing. Each of them builds the deletes index
+as part of the call.
+
+**`spellload.dictionary` is the same thing with the file read for
+you.** It is the only reason to depend on the `[fs]` module.
+
+**`spelllook.lookup` corrects one word.** `lookup_with` also consults a
+user dictionary, whose hits sort before the base dictionary's at the
+same distance.
+
+**`SpellVerbosity` chooses how much comes back.** `SpellTop` is the one
+best suggestion, which is what an autocorrect wants and the only mode
+that can stop early. `SpellClosest` is every suggestion at the smallest
+distance found, which is what a menu wants. `SpellAll` is everything
+within the bound, for a caller doing its own ranking.
+
+**`spellseg.segment` splits text that has no spaces.**
+`segment_with` is the same with a bigram table.
+`spellseg.correct_compound` is the other problem: text whose spaces are
+in the wrong places.
+
+**`spellhun.parse_aff` and `parse_dic` read a Hunspell pair; `expand`
+turns them into a word list.** `spellhun.unsupported_in` reports what a
+given `.aff` file uses that this reader refuses.
+
+**`spelllook.rerank` takes a named function.** Use it to apply
+knowledge this package does not have: a keyboard layout, the document's
+own vocabulary, the word the user chose last time.
+
+## The rules a user needs
+
+1. **A lookup bound above the dictionary's `max_distance` is
+   refused.** This is the refusal the package exists to make. A larger
+   bound does not fail in the algorithm; it finds fewer suggestions,
+   because the further neighbours were never indexed. A word with no
+   suggestion reads exactly like a word that is spelled correctly.
+   `SpellBoundTooLarge` names both numbers.
+2. **`max_distance` belongs to the dictionary, not the query.** It is
+   fixed when the index is built. `spelldict.params` refuses a value
+   outside 0 to 3, because above 3 the index is larger than the corpus
+   it indexes.
+3. **The index is much larger than the word list.** Over the
+   82 765-word English frequency list the deletes index holds roughly
+   the numbers below. `spelldict.index_size` reports the real figure
+   for a caller's own corpus.
+
+   | Distance | Index entries |
+   | --- | --- |
+   | 1 | 0.6 million |
+   | 2 | 2.7 million |
+   | 3 | 15 million |
+
+4. **Suggestions are ranked by distance first and frequency second.**
+   Frequency alone suggests `the` for almost everything, because `the`
+   is two edits from a great many four-letter strings. Distance alone
+   suggests whichever neighbour was indexed first, which for `hte` is
+   as likely to be `ate` as `the`. `SpellSuggestion` carries both
+   numbers so a caller can re-rank.
+5. **The deletes index answers candidates, not answers.** Two words
+   sharing a delete string are close in the deletes sense, which admits
+   pairs a person would not call close. Every candidate is then checked
+   with a real bounded Damerau-Levenshtein distance, which is
+   fuzzy-nv's `fuzzydist.osa_within`. `spelllook.distance` exposes that
+   check, and `spelllook.candidates` exposes the unchecked set.
+6. **Words differing only after the prefix are not candidates for each
+   other.** At the default prefix length of 7, `member` and `membre`
+   are found and `internationalisation` and `internationalization` are
+   not. `spelldict.covers` answers that for a pair, so it is checkable
+   rather than discovered from a missing suggestion.
+7. **Words shorter than `min_word_length` are indexed but generate no
+   deletes.** Every delete of a two-letter word matches half the
+   alphabet.
+8. **A dictionary built from a word list with no counts ranks by
+   distance alone.** `of_words` gives every word a frequency of 1, so
+   two suggestions at the same distance come out in an arbitrary order.
+   A Hunspell dictionary has no frequencies, so this applies to every
+   expanded one.
+9. **An empty suggestion list is not an error.** Most unknown words in
+   a real document are names, code and jargon.
+10. **An empty dictionary has its own fault variant.**
+    `SpellEmptyDictionary`, because every lookup against one answers no
+    suggestions, which reads exactly like a correctly spelled document.
+11. **A zero frequency is refused as well as a negative one.** A
+    zero-frequency entry sorts below every other suggestion and can
+    never be chosen, so it is a word somebody meant to include and did
+    not.
+12. **Segmentation is scored by the sum of the parts' log
+    probabilities.** Maximising the number of dictionary words splits
+    `whereas` into `where` and `as`. Maximising the longest word gets
+    `together` wrong in the other direction. `SpellSegment` carries a
+    `log_probability` rather than a count, because a dozen
+    probabilities near 1e-5 multiplied together underflow a float.
+    `spellseg.naive_word_count` is published as the answer this package
+    does not use, so the two can be compared.
+13. **The bigram table is optional and makes the difference on real
+    text.** Unigram probabilities alone cannot tell `input` from
+    `in put`. `spellseg.no_bigrams()` is the empty one.
+14. **A language is a value, not a table.** `SpellLanguage` carries the
+    BCP 47 tag, whether to fold case, and which characters count as
+    inside a word. An apostrophe is inside `don't` and a hyphen inside
+    `well-known`, and a checker that split on them reports two unknown
+    words for one correct one.
+15. **Case folding is unicode-nv's, and the `UniData` is the
+    caller's.** `spelldict.normalize` takes it as an argument, so
+    `STRASSE` and `straße` are one entry. The table is 245 KB and this
+    package does not decide whether a program pays for it.
+16. **The Hunspell reader implements the options that produce words,
+    and refuses the rest by name.** `SET`, `FLAG`, `PFX`, `SFX`,
+    `NOSUGGEST`, `WORDCHARS`, `ICONV` and `OCONV` are read, and `TRY`
+    is carried without being used. The compound family,
+    `COMPOUNDRULE`, `CHECKCOMPOUND*`, `PHONE`, `REP`, `MAP`, `BREAK`,
+    `AM` and `COMPLEXPREFIXES` are refused.
+    `spellhun.unsupported_in` lists every one a file uses at once, and
+    `spellhun.supported_options` lists what is read.
+17. **A flag is not always one character.** `FLAG long`, `FLAG num`
+    and `FLAG UTF-8` change how a `.dic` line's flag field is split.
+    Assuming one character misreads every dictionary with more than
+    about sixty affix rules, and the failure is a word list quietly
+    missing most of its inflections. `spellhun.split_flags` is that
+    split.
+18. **`NOSUGGEST` words are recognised and never offered.**
+    `spellhun.nosuggest_words` keeps them, which most ports of SymSpell
+    drop.
+19. **Only UTF-8 and ISO8859-1 are decoded.** A `.aff` whose `SET`
+    names another encoding is refused by name rather than read as
+    mojibake.
+
+## What is not included
+
+- **The word lists themselves.** They are downloaded once by the
+  program that uses them. Three are worth naming.
+
+  | File | Size | What it is |
+  | --- | --- | --- |
+  | `frequency_dictionary_en_82_765.txt` | 600 KB | 82 765 English words with counts, from the SymSpell repository under MIT. Every SymSpell benchmark is quoted against this list. |
+  | `frequency_bigramdictionary_en_243_342.txt` | 5 MB | 243 342 word pairs. Only `spellseg.segment_with` wants it. |
+  | A Hunspell `.dic` and `.aff` pair | 550 KB and 20 KB for `en_US` | From the LibreOffice or Mozilla collections. |
+
+  Shipping them would put six megabytes of data in every consumer's
+  dependency lock. Hunspell dictionaries also carry per-language
+  licences, and a package shipping a hundred word lists would be
+  shipping a hundred licences.
+- **Downloading anything.** A library that fetched a file would be
+  making a network request nobody asked for, and would need the
+  network effect to do it.
+- **Lookup-time Hunspell behaviour.** Compounding, phonetic
+  suggestion and morphological analysis are what most of the seventy
+  `.aff` options describe. This package expands affixes into a flat
+  word list once, and everything after that is SymSpell.
+- **Grammar, style and context.** One word at a time, or one run of
+  words for segmentation.
+- **Running on a microcontroller.** The package makes no such claim.
+  The deletes index is millions of entries.
+- **A `core` layer with `spellload` named as the one host module.**
+  That declaration is for a package whose subject is the pure half.
+  This package's subject is checking spelling on a machine that has a
+  dictionary on it, so it declares `host` and the table above says
+  which five modules perform nothing.
+
+## Related packages
+
+- [fuzzy-nv](https://novo-lang.org/packages/fuzzy-nv) supplies the
+  bounded Damerau-Levenshtein distance that verifies every candidate.
+  Its `fuzzyscore` half answers a different question: how well a short
+  needle fits a longer candidate, which is what a completion menu
+  wants.
+- [unicode-nv](https://novo-lang.org/packages/unicode-nv) supplies the
+  case folding and the grapheme boundaries the edit distance counts in.
+- [diff-nv](https://novo-lang.org/packages/diff-nv) describes how one
+  text becomes another. A spell checker suggests what one word should
+  have been.
+- `std.cli` in the standard library can offer a "did you mean" over
+  subcommand names, which is fuzzy-nv's `fuzzydist.nearest` and needs
+  no dictionary at all.
+
+## Tests
+
+The reference implementation is **SymSpell** itself, for the algorithm,
+the default parameters and the benchmark corpus. **Hunspell**'s own
+documentation is the reference for the `.aff` and `.dic` formats.
+Peter Norvig's spelling corrector is the baseline the deletes approach
+is measured against.
+
+```bash
+novo test --isolate tests/spelllook_tests.nv   # 15 tests: lookup, ranking, the refusal
+novo test --isolate tests/spellseg_tests.nv    # 16 tests: segmentation and its cost rule
+novo test --isolate tests/spellload_tests.nv   # 13 tests: word lists and Hunspell files
 ```
 
-## The layer, and why
+The suite asserts that a bound above the dictionary's is refused rather
+than answered with fewer suggestions, that ranking by frequency alone
+and by distance alone each give the wrong answer for `hte`, that a
+candidate from the deletes index is rejected by the real distance
+check, that two words differing after the prefix are not candidates,
+that the log-probability rule and the word-count rule disagree on
+`whereas` and `together`, that a user dictionary word outranks a
+commoner base dictionary word at the same distance, that a long flag
+field is split correctly, and that an unsupported `.aff` option is
+named rather than skipped.
 
-`host`, and five of the six modules declare nothing.
+The tests compile today and fail at run, each on the
+`not implemented: spellcheck-nv.<module>.<fn>` panic that is its body.
+That is the expected state of an interface release. They turn green one
+at a time as bodies land.
 
-| module | row | why |
-| --- | --- | --- |
-| `spellfault` | `[]` throughout | a fault is a value |
-| `spelldict` | `[]` throughout | the dictionary and the deletes index |
-| `spelllook` | `[]` throughout | a correction is a hash probe and arithmetic |
-| `spellseg` | `[]` throughout | segmentation is a dynamic program |
-| `spellhun` | `[]` throughout | the `.dic` / `.aff` reader, over text |
-| `spellload` | `[fs]` | the only module that performs anything |
+## Implementation status
 
-**This package is one step from `core` and says which step.**
-Everything a caller does at run time is `[]`; the only thing that is
-not is the file.  A consumer that embeds its word list, reads it over a
-socket, or takes it from a database calls `spelldict.of_lines` and
-never reaches `spellload`.
+Nothing is implemented. The table lists the surface an implementation
+has to fill.
 
-`layer = "core"` with `host_modules = ["spellload"]` was considered and
-rejected.  The narrower declaration is for a package whose *subject* is
-the pure half; this package's subject is checking spelling on a machine
-that has a dictionary on it, and a `core` package with a host module
-advertises a `core` package that a `core` consumer cannot use for the
-ordinary case.
-
-## The load-bearing interface
-
-**`SpellDict.params.max_distance`, and `lookup` refusing a bound above
-it.**
-
-SymSpell replaces Norvig's approach — generate every edit of the query
-and look each up, about 114,000 candidates per word at distance 2 —
-with deletes on both sides.  The dictionary's deletes are computed once
-at build time, the query's at lookup, and a shared entry proves the two
-words are within the distance.  Deletes alone suffice because an
-insertion, a substitution and a transposition each become a deletion
-when you look at the pair from the other side.  A query then produces a
-few hundred deletes instead of a hundred thousand.
-
-**The cost is the index, and it grows binomially with the distance.**
-Every word of length n contributes C(n,1) + … + C(n,d) variants.  Over
-the 82,765-word English frequency list, roughly:
-
-| distance | index entries |
+| Item | Implemented |
 | --- | --- |
-| 1 | ~0.6 million |
-| 2 | ~2.7 million |
-| 3 | ~15 million |
-
-So `max_distance` is a property of the **dictionary**, fixed when the
-index is built, and not an argument to `lookup`.  A caller that built
-at 2 and looks up at 3 does not get an error from the algorithm: it
-gets **fewer suggestions**, because the three-edit neighbours were
-never indexed — and a word with no suggestion reads exactly like a word
-that is spelled correctly.  `spelllook.lookup` refuses that bound and
-names both numbers, and it is the one refusal this package exists to
-make.
-
-`spelldict.index_size` is published for the same reason: the table
-above is one word list, and a caller with their own corpus measures the
-ratio on their own data before choosing.
-
-## The other decision: distance first, frequency second
-
-**That order is the quality of a spell checker.**
-
-- **Frequency alone** suggests `the` for almost everything, because
-  `the` is two edits from a great many four-letter strings and is the
-  commonest word in English by an order of magnitude.
-- **Distance alone** suggests whichever one-edit neighbour happened to
-  be indexed first, which for `hte` is as likely to be `ate` as `the`.
-
-The pair is what makes the first suggestion usually right.
-`SpellSuggestion` carries both halves so a caller can re-rank with
-knowledge this package does not have — a keyboard layout, the
-document's own vocabulary, the word the user chose last time — and
-`spelllook.rerank` takes a **named function** for that, not a closure.
-
-And the verification is a real edit distance.  The deletes index
-answers *candidates*, not answers: two words sharing a delete variant
-are within the bound in the deletes-only sense, which admits pairs a
-person would not call close.  `fuzzydist.osa_within` is the check,
-which is why fuzzy-nv is a dependency rather than a second
-implementation of Damerau-Levenshtein in this package.
-
-## The prefix length, and what it costs
-
-Deletes are generated from the first `prefix_length` characters only —
-7 in the reference implementation — which keeps a long word's
-contribution constant instead of binomial.  The cost is stated rather
-than hidden: two words that differ only *after* the prefix are not
-candidates for each other, so at a prefix of 7 `member` and `membre`
-are found and `internationalisation` and `internationalization` are
-not.  `spelldict.covers` answers that for a pair, so it is checkable
-rather than discovered from a missing suggestion.
-
-## Segmentation: two problems that look like one
-
-- **A compound with the spaces in the wrong places.**  `whereis th
-  elove` is three tokens, none of them a word, and the correction is
-  `where is the love` — which no per-word lookup can reach, because
-  correcting `elove` in isolation gives `glove` and correcting `th`
-  gives `the`, and the two are wrong together.
-  `spellseg.correct_compound` splits tokens and joins the halves to
-  their neighbours.
-- **Text with no spaces at all.**  A hashtag, a concatenated
-  identifier, a URL path segment.  `spellseg.segment` is a dynamic
-  program over the string.
-
-**And the cost function is where every naive segmenter goes wrong.**
-Maximising the *number* of dictionary words splits `whereas` into
-`where` + `as`; maximising the length of the longest word is greedy and
-gets `together` from `to` + `get` + `her` wrong in the other direction.
-What works is the product of the parts' word probabilities —
-equivalently the sum of their logarithms, which is why `SpellSegment`
-carries a `log_probability` and not a count: a dozen probabilities
-around 1e-5 multiplied together underflows a float.
-
-`spellseg.naive_word_count` is published **as the wrong answer**, so
-the tests assert that the two rules disagree on exactly those cases.  A
-cost function is only defensible against the ones it beats, and a
-package that argued for its choice in prose alone would have no way to
-notice an implementation that silently used the other.
-
-The bigram dictionary is optional and makes the difference on real
-text: unigram probabilities alone cannot tell `in put` from `input`,
-and the pair's count can.  It is five megabytes, so it is a separate
-value a caller loads or does not.
-
-## Hunspell, and exactly how much of it
-
-Why read it at all, given that SymSpell wants a frequency list: because
-the word lists that exist are Hunspell's.  Every operating system,
-browser and office suite ships them; they are maintained per language
-by people who speak it.  A SymSpell frequency list exists for English
-and a handful of others; a Hunspell dictionary exists for about a
-hundred languages.  `spellhun.expand` turns a `.dic` plus an `.aff`
-into the word list `spelldict.of_words` takes.
-
-**The scope is named rather than discovered.**  Hunspell's `.aff`
-format has some seventy options and most describe *lookup-time*
-behaviour — compounding, phonetic suggestion, morphological analysis.
-This package expands affixes into a flat word list once and everything
-after that is SymSpell, so the reader implements exactly the options
-that produce words:
-
-| read | refused by name |
-| --- | --- |
-| `SET`, `FLAG`, `PFX`, `SFX` | `COMPOUNDRULE` and the compound family |
-| `TRY` (carried, not used) | `PHONE`, `REP`, `MAP`, `BREAK` |
-| `NOSUGGEST`, `WORDCHARS` | `CHECKCOMPOUND*`, `AM`, `COMPLEXPREFIXES` |
-| `ICONV`, `OCONV` | everything else |
-
-A `.dic` that needs a refused option produces a word list missing its
-compounds, and a silent partial expansion is worse than a refusal that
-names the option.  `spellhun.unsupported_in` lists them all at once,
-because a person deciding whether a dictionary is usable wants all of
-them rather than a loop of edits.
-
-Two details most readers get wrong, both published as functions:
-`spellhun.split_flags` — assuming one character per flag misreads every
-dictionary with more than about sixty affix rules, and the failure is a
-word list quietly missing most of its inflections — and
-`spellhun.nosuggest_words`, which most SymSpell ports drop, throwing
-away a dictionary's deliberate "recognised but never offered".
-
-**And a Hunspell dictionary has no frequencies.**  Every expanded word
-gets a count of 1, so ranking falls back to edit distance alone.  That
-is a real quality loss and is why the English frequency list is still
-preferred where one exists.
-
-## The word lists are not in this package
-
-What a caller downloads, once, and what to expect:
-
-| file | size | what |
-| --- | --- | --- |
-| `frequency_dictionary_en_82_765.txt` | ~600 KB | 82,765 English words with counts, from the SymSpell repository (MIT).  Counts are Google Books Ngram crossed with SCOWL.  **Every SymSpell benchmark is quoted against this list**, so a port measured on anything else is not comparable. |
-| `frequency_bigramdictionary_en_243_342.txt` | ~5 MB | 243,342 word pairs.  Only `spellseg.segment_with` wants it. |
-| a Hunspell `.dic` + `.aff` | ~550 KB + 20 KB for `en_US` | From the LibreOffice or Mozilla collections.  German, Hungarian and Polish are larger and use options this package refuses. |
-
-**And the index is larger than any of them**: 600 KB of word list
-becomes roughly 2.7 million delete entries at distance 2.
-`spelldict.index_size` is the number, and a program on a small machine
-should measure it before choosing a distance.
-
-None of this is vendored here, for two reasons.  The first is size: a
-package that shipped them would be six megabytes of data in every
-consumer's lock file, most of which most consumers do not want.  The
-second is licensing: Hunspell dictionaries carry per-language licences
-— LGPL, MPL, BSD and a few with their own terms — and a package
-shipping a hundred word lists would be a package shipping a hundred
-licences.
-
-There is no fetch in this package either.  A library that downloaded a
-file would be a library making a network request nobody asked for, and
-it would need `[net]` to do it.
-
-## Language is a value
-
-There is no table of languages here and no per-language logic.  What
-actually differs between languages in a SymSpell checker is the word
-list and the case-folding rules, and both arrive as arguments:
-`SpellLanguage` carries a BCP 47 tag, whether to fold case, and which
-characters are inside a word — an apostrophe is inside `don't` and a
-hyphen inside `well-known`, and a checker that split on them reports
-two unknown words for one correct one.
-
-The folding is unicode-nv's `ucase.fold` rather than an ASCII
-lowercase, so `STRASSE` and `straße` are one entry, and the `UniData`
-is the caller's — that table is 245 KB and this package does not decide
-whether a program pays for it.
-
-## Dependencies
-
-Two, both `core`:
-
-- **fuzzy-nv** — `fuzzydist.osa_within`, the bounded
-  Damerau-Levenshtein that verifies every candidate.  Writing a second
-  one here would be a second original that drifts.
-- **unicode-nv** — case folding and the grapheme boundaries the edit
-  distance counts in.
+| `spellload.EN_FREQUENCY_FILE`, `.EN_BIGRAM_FILE`, `.EN_FREQUENCY_WORDS`, `.EN_BIGRAM_PAIRS` | yes (they are constants) |
+| `spellfault.is_caller_error`, `.line_of`, `SpellFault.message` | no |
+| `spelldict.language`, `.with_word_chars`, `.case_sensitive` | no |
+| `spelldict.default_params`, `.params`, `.entry` | no |
+| `spelldict.empty`, `.of_entries`, `.of_lines`, `.of_words`, `.add` | no |
+| `spelldict.has`, `.frequency`, `.word_count`, `.index_size`, `.covers`, `.deletes`, `.normalize` | no |
+| `spelllook.lookup`, `.lookup_with`, `.candidates`, `.distance` | no |
+| `spelllook.verbosity_name`, `.is_plausible`, `.rerank` | no |
+| `spelllook.user_dict`, `.user_words`, `.with_word`, `.with_forbidden` | no |
+| `spelllook.is_known`, `.unknown_words` | no |
+| `spellseg.segment`, `.segment_with`, `.joined`, `.is_plausible` | no |
+| `spellseg.correct_compound`, `.correct_compound_with` | no |
+| `spellseg.no_bigrams`, `.bigrams_of_lines`, `.bigram_count` | no |
+| `spellseg.log_probability`, `.naive_word_count` | no |
+| `spellhun.parse_aff`, `.empty_aff`, `.parse_dic`, `.expand`, `.expand_stem` | no |
+| `spellhun.nosuggest_words`, `.language_of`, `.split_flags` | no |
+| `spellhun.supports`, `.supported_options`, `.unsupported_in` | no |
+| `spellload.dictionary`, `.bigrams`, `.hunspell`, `.hunspell_words`, `.is_word_list` | no |
+| `spellload.user_dictionary`, `.save_user_dictionary` | no |
 
 ## Licence
 
-Apache-2.0.
+Apache-2.0. See `LICENSE`.
+
+<!-- docs/writing-a-readme.md is the style guide for this page. -->

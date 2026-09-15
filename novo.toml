@@ -1,6 +1,6 @@
 [package]
 name        = "spellcheck-nv"
-version     = "0.0.1"
+version     = "0.0.2"
 description = "SymSpell over a dictionary the caller loads: the deletes index built once at a fixed edit distance, lookup ranked by distance then frequency, compound-word and no-space segmentation, a scoped Hunspell .dic/.aff reader, and a user dictionary that overlays.  Every lookup is `[]` and only loading a file is `[fs]`.  Interface only — every body is a todo()."
 license     = "Apache-2.0"
 
