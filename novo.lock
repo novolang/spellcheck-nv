@@ -3,13 +3,13 @@
 [fuzzy-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.0.1"
-version = "0.0.1"
-hash = "ba153af656be2a6b1898a774860128dbbafdc2c14bdf4d3b90fa1f96393cc785"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "b400a1b50f5be3044929ac8c998ca50a4445246112f5bf44f7c5004cd6d93c17"
 
 [unicode-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.0.1"
-version = "0.0.1"
-hash = "e72dc94d06a8697b2c1451d058f53579777b9c5e5c43559e0b8ec3d1ab50d9b8"
+req = "^0.1.3"
+version = "0.1.3"
+hash = "bb136fc5a87b6306b006781512a2b65ec4b0d8b86d4016ba7d94ee089ea2c120"

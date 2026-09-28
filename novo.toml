@@ -1,6 +1,6 @@
 [package]
 name        = "spellcheck-nv"
-version     = "0.0.2"
+version     = "0.0.3"
 description = "SymSpell over a dictionary the caller loads: the deletes index built once at a fixed edit distance, lookup ranked by distance then frequency, compound-word and no-space segmentation, a scoped Hunspell .dic/.aff reader, and a user dictionary that overlays.  Every lookup is `[]` and only loading a file is `[fs]`.  Interface only — every body is a todo()."
 license     = "Apache-2.0"
 
@@ -50,9 +50,9 @@ novo        = ">= 0.8.9"
 # and each candidate is what ranks them, and `fuzzydist.osa_within` is
 # that arithmetic with the bound already in it.  Writing a second one
 # here would be a second original that drifts.  `core`.
-fuzzy-nv = "^0.0.1"
+fuzzy-nv = "^0.1.0"
 
 # Case folding, so `STRASSE` and `straße` are one dictionary entry, and
 # the grapheme boundaries the edit distance counts in.  The `UniData`
 # is the caller's — see the README on its size.  `core`.
-unicode-nv = "^0.0.1"
+unicode-nv = "^0.1.3"
