@@ -1,0 +1,157 @@
+// tests/spellcheck_nv_edge_tests.nv — the corners the other three
+// suites do not stand in.
+//
+// Those three assert the DESIGN: the interface's own promises, the
+// faults, the two refusals.  This one pins the three decisions the
+// interface states in prose and nowhere else — where a word boundary
+// falls when the text is not ASCII, that a suggestion comes back in
+// the case the caller typed, and how two candidates at one distance
+// are ordered — so that a later change to any of them has to break a
+// test that says why it was that way.
+//
+// A TOKENIZER NEEDS A BOUNDARY, NOT A CORPUS, so the dictionary here
+// is a handful of words built in memory and no file is touched.
+
+use std.test
+use std.list
+use spelldict
+use spelllook
+
+// The words the cases below need, with counts chosen so the ranking
+// cases have something to order.
+fn small() -> SpellDict
+    match spelldict.of_entries(spelldict.language("en"), spelldict.default_params(),
+                               [spelldict.entry("the", 100), spelldict.entry("cat", 50),
+                                spelldict.entry("cot", 50), spelldict.entry("cut", 10), spelldict.entry("cit", 10),
+                                spelldict.entry("cafe", 20), spelldict.entry("hello", 30)])
+        Err(_) => spelldict.empty(spelldict.language("en"), spelldict.default_params())
+        Ok(d)  => d
+
+// Every word `unknown_words` finds in a text, as `start:end:word`
+// separated by `;`, which is one string a case can assert on.
+fn spans(d: SpellDict, text: Str) -> Str
+    match spelllook.unknown_words(d, spelllook.user_dict(), text)
+        Err(_)    => "ERR"
+        Ok(found) =>
+            var parts: [Str] = []
+            for sp in found
+                list.push(parts, "${sp.start}:${sp.end}:${sp.word}")
+            str.join(parts, ";")
+
+// The suggestions for a word, as `word@distance/count` separated by
+// `,`.
+fn suggestions(d: SpellDict, word: Str) -> Str
+    match spelllook.lookup(d, word, 2, SpellAll)
+        Err(_) => "ERR"
+        Ok(ss) =>
+            var parts: [Str] = []
+            for s in ss
+                list.push(parts, "${s.word}@${s.distance}/${s.count}")
+            str.join(parts, ",")
+
+@test
+fn test_a_combining_mark_rides_with_the_letter_it_sits_on() [io]
+    // U+0301 is a combining acute, so `e` and the mark are one
+    // grapheme cluster and one word — the boundary is between the
+    // cluster and the space, not between the letter and its accent.
+    // The WORD is six bytes, because the offsets are byte offsets into
+    // the caller's own string and both characters count.
+    let d = small()
+
+    test.assert_eq_str(spans(d, "cafe\u{301}"), "0:6:cafe\u{301}")
+    test.assert(str.len("cafe\u{301}") == 6)
+
+    test.case("and the composed form is a DIFFERENT string to this package")
+    // `cafe` is in the dictionary and `café` is not, because the
+    // package folds case and does not compose: a caller with text off
+    // a disk or a socket normalises it with `unicode-nv`'s
+    // `unorm.normalize` first, and it is the caller's decision which
+    // normal form its own storage uses.
+    test.assert_eq_str(spans(d, "cafe"), "")
+
+@test
+fn test_a_han_run_comes_out_one_character_at_a_time_and_katakana_does_not() [io]
+    // UAX #29 puts a boundary between two ideographs — a Han run is
+    // written without spaces because each character is a word — and no
+    // boundary inside a Katakana run.  Both are three characters and
+    // nine and eighteen bytes, and they segment differently, which is
+    // why the tokenizer asks `unicode-nv` rather than counting bytes.
+    let d = small()
+
+    test.assert_eq_str(spans(d, "日本語"), "0:3:日;3:6:本;6:9:語")
+
+    test.case("and a katakana run is one word")
+    test.assert_eq_str(spans(d, "コンピュータ"), "0:18:コンピュータ")
+
+@test
+fn test_the_characters_inside_a_word_are_the_language_s() [io]
+    // The language's `word_chars` are `'-`: an apostrophe or a hyphen
+    // BETWEEN two letters belongs to the word, so `don't` and
+    // `well-known` are one token each rather than three and two.  A
+    // dash that is not one of them — an em dash — breaks the word, so
+    // a tokenizer that treated every non-letter as a boundary and one
+    // that treated every punctuation mark as inside the word both
+    // answer differently from this.
+    let d = small()
+
+    test.assert_eq_str(spans(d, "well-known"), "0:10:well-known")
+    test.assert_eq_str(spans(d, "don't"), "0:5:don't")
+    test.assert_eq_str(spans(d, "x—y"), "0:1:x;4:5:y")
+
+    test.case("and a typographic apostrophe joins a word without help")
+    // U+2019 is a MidLetter to UAX #29, so the two letters around it
+    // are one word even though it is not in `word_chars` — the
+    // character is inside the boundary for a reason the boundary rules
+    // state, not because a caller listed it.
+    test.assert_eq_str(spans(d, "don’t"), "0:7:don’t")
+
+    test.case("and a digit inside a word does not split it")
+    test.assert_eq_str(spans(d, "utf8"), "0:4:utf8")
+    test.assert_eq_str(spans(d, "abc123"), "0:6:abc123")
+
+    test.case("and a span carries where the word was in the caller's text")
+    test.assert_eq_str(spans(d, "hello wrold"), "6:11:wrold")
+
+@test
+fn test_a_suggestion_comes_back_in_the_case_the_word_was_typed() [io]
+    // The classic defect is to lowercase for the lookup and return the
+    // lowercase form, so `Teh` suggests `the` and the caller's sentence
+    // loses its capital.  The dictionary holds `the`; the suggestion is
+    // recased to the input's own shape — all capitals, an initial
+    // capital, or the dictionary's own case when the input mixes them
+    // and there is no shape to copy.
+    let d = small()
+
+    test.assert_eq_str(suggestions(d, "Teh"), "The@1/100")
+    test.assert_eq_str(suggestions(d, "TEH"), "THE@1/100")
+    test.assert_eq_str(suggestions(d, "teh"), "the@1/100")
+
+    test.case("and a mixed-case input has no shape, so a caller must choose")
+    // `tEh` is not all capitals and does not start with one: there is
+    // no rule that recovers the caller's intent from it, so the
+    // dictionary's own spelling comes back rather than a guess.
+    test.assert_eq_str(suggestions(d, "tEh"), "the@1/100")
+    test.assert_eq_str(suggestions(d, "CXT"), "CAT@1/50,COT@1/50,CIT@1/10,CUT@1/10")
+
+@test
+fn test_two_candidates_at_one_distance_are_ordered_by_count_then_by_word() [io]
+    // Distance first, then frequency, then the word itself.  The last
+    // key is what makes the order STABLE: `cat` and `cot` are both one
+    // edit from `cxt` and both count 50, and without a final key they
+    // would come out in whatever order the deletes index happened to
+    // produce — which changes when the index changes.
+    let d = small()
+
+    test.assert_eq_str(suggestions(d, "cyt"), "cat@1/50,cot@1/50,cit@1/10,cut@1/10")
+
+    test.case("and a commoner word at the same distance wins")
+    // `cot` counts 50 and `cit` and `cut` count 10, so the commoner one
+    // comes first — and `cit` comes before `cut`, which is the last key
+    // deciding two words the first two keys cannot tell apart.
+    test.assert_eq_str(suggestions(d, "cyt"), "cat@1/50,cot@1/50,cit@1/10,cut@1/10")
+
+    test.case("and a word three edits away is not offered at all")
+    // `the` is the commonest word in the dictionary and three edits
+    // from `cyt`: frequency is the second key, not a reason to suggest
+    // a different word.
+    test.assert_eq_str(suggestions(d, "the"), "the@0/100")

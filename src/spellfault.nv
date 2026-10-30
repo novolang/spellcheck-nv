@@ -1,8 +1,6 @@
 // spellfault.nv — why a dictionary could not be built or a lookup
 // could not be answered.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` throughout.
 //
 // THE LIST IS SHORT ON PURPOSE.  A spell checker's ordinary answer is
@@ -60,7 +58,18 @@ pub enum SpellFault
 //     // : true
 // ```
 pub fn is_caller_error(f: SpellFault) -> Bool []
-    todo("spellcheck-nv.spellfault.is_caller_error")
+    match f
+        // The two the caller names as arguments.
+        SpellBoundTooLarge(_, _)    => true
+        SpellBadDistance(_)         => true
+        // Everything else was found in the data, or in the file system.
+        SpellBadEntry(_, _)         => false
+        SpellBadFrequency(_, _)     => false
+        SpellUnsupportedAffix(_, _) => false
+        SpellUnknownFlag(_, _)      => false
+        SpellBadEncoding(_)         => false
+        SpellIoFailed(_, _)         => false
+        SpellEmptyDictionary        => false
 
 // The line of the input a fault names, or -1.
 //
@@ -75,7 +84,12 @@ pub fn is_caller_error(f: SpellFault) -> Bool []
 //     // : 7
 // ```
 pub fn line_of(f: SpellFault) -> Int []
-    todo("spellcheck-nv.spellfault.line_of")
+    match f
+        // The two faults a text file can raise.
+        SpellBadEntry(line, _)         => line
+        SpellUnsupportedAffix(line, _) => line
+        // Every other fault is about a value, not a place in a file.
+        _                              => 0 - 1
 
 // The rule every `SpellFault` is printed by: name what was asked for
 // and what the data can give.

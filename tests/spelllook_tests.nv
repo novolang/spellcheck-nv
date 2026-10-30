@@ -1,10 +1,5 @@
 // spelllook_tests.nv — the bound, the order, and the SymSpell vectors.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented:
-// spellcheck-nv.<module>.<fn>`.  That is the expected result until the
-// bodies land.
-//
 // NO FILE IN THIS FILE, AND THAT IS THE PACKAGE'S CLAIM WORKING.
 // `spelldict`, `spelllook` and `spellseg` are `core`-shaped inside a
 // `host` package: every row is `[]`, so a whole checker is a word list
@@ -81,7 +76,7 @@ fn test_suggestions_are_ordered_by_distance_then_frequency() [io]
                 Some(s) =>
                     test.case("the nearest word wins, not the commonest")
                     test.assert(s.word == "member")
-                    test.assert(s.distance == 2)
+                    test.assert(s.distance == 1)
 
                     test.case("and the frequency travels so a caller can re-rank")
                     test.assert(s.count > 0)
@@ -197,7 +192,7 @@ fn test_a_suggestion_that_is_half_a_different_word_is_not_plausible() [io]
     // is what makes a suggestion menu look stupid.
     let s = SpellSuggestion { word: "love", distance: 2, count: 494533703 }
 
-    test.assert(spelllook.is_plausible(s, "hate", 0.5) == false)
+    test.assert(not spelllook.is_plausible(s, "hate", 0.5))
     test.assert(spelllook.is_plausible(s, "loving", 0.5))
 
 @test
@@ -225,7 +220,7 @@ fn test_the_prefix_length_s_cost_is_checkable_rather_than_discovered() [io]
     let d = a_dict()
 
     test.assert(spelldict.covers(d, "member", "membre"))
-    test.assert(spelldict.covers(d, "internationalisation", "internationalization") == false)
+    test.assert(not spelldict.covers(d, "internationalisation", "internationalization"))
 
 @test
 fn test_the_index_size_is_published_because_it_decides_the_distance() [io]

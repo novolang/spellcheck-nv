@@ -1,7 +1,5 @@
 // spellseg.nv — compound words, and text with the spaces missing.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `core`-shaped inside a `host` package: every row here is `[]`.
 //
 // TWO DIFFERENT PROBLEMS THAT LOOK LIKE ONE, and separating them is
@@ -42,6 +40,352 @@
 // loads or does not — and the README says what is lost by not.
 
 use std.list
+use std.math
+use spelldict
+use spellfault
+use spelllook
+use ucase
+use udata
+use ugrapheme
+
+// The score a table cell holds before any path reaches it.  A score is
+// a sum of logarithms, each at most zero, so nothing real is this low.
+fn unreached() -> Float
+    0.0 - 1000000000000.0
+
+// A dictionary's total count: the denominator `ln(count / total)`
+// divides by.
+fn dict_total(d: SpellDict) -> Int
+    var total = 0
+    for c in d.counts
+        total = total + c
+    total
+
+// The run boundaries of a string's grapheme clusters, and its end.
+//
+// The segmenter cuts between clusters and never inside one: a cut by
+// byte would cut a multi-byte character in half, and a cut by code
+// point would cut a combining mark from the character it accents.
+fn cluster_starts(text: Str) -> [Int]
+    var out: [Int] = []
+    for c in ugrapheme.clusters(text)
+        list.push(out, c.start)
+    list.push(out, str.len(text))
+    out
+
+// One part of the text, with nothing corrected.
+fn part_of(d: SpellDict, w: Str) -> SpellSegment
+    SpellSegment { word: w, corrected: w, log_probability: log_probability(d, w) }
+
+// One part, corrected: the text as it was written and the word it
+// should have been.  The probability is the corrected word's, because
+// the correction is the text a caller keeps.
+fn corrected_part(d: SpellDict, w: Str, c: Str) -> SpellSegment
+    SpellSegment { word: w, corrected: c, log_probability: log_probability(d, c) }
+
+// The score of one part in the model the caller asked for.
+//
+// `mode` 0 is the sum of the parts' log probabilities, 1 is the same
+// with the bigram of the part before, and 2 is the count of dictionary
+// words that `naive_word_count` publishes as the wrong answer.  This
+// function is the whole difference between the three: the dynamic
+// program below is the same one, and so is every table it fills.
+fn part_score(d: SpellDict, b: SpellBigrams, prev: Str, w: Str, mode: Int) -> Float
+    if mode == 2
+        if spelldict.has(d, w)
+            return 1.0
+        return 0.0
+    if mode == 1
+        return bigram_term(d, b, prev, w)
+    log_probability(d, w)
+
+// The log probability of a part given the part before it.
+//
+// `ln(count(a b) / count(a))`, which is the comparison a unigram table
+// cannot make: `in put` is a rare phrase even though `in` and `put` are
+// each common words, and that ratio is what separates it from `input`.
+// A pair the table does not hold — and every pair when the table is
+// empty — falls back to the unigram, so `segment_with` and `segment`
+// answer the same thing wherever the table is silent.
+fn bigram_term(d: SpellDict, b: SpellBigrams, prev: Str, w: Str) -> Float
+    if str.is_empty(prev)
+        return log_probability(d, w)
+    let before = spelldict.frequency(d, prev)
+    if before < 1
+        return log_probability(d, w)
+    let pair = bigram_count(b, prev, w)
+    if pair < 1
+        return log_probability(d, w)
+    math.log(pair as Float / before as Float)
+
+// The best segmentation of the text under one cost function.
+//
+// The state is (position, length of the last part) and not position
+// alone, because in the bigram model a part's score depends on the part
+// before it.  On an equal score the longer last part wins — SymSpell's
+// own preference, where a candidate of the maximum length replaces the
+// cell — so the answer is a function of the input and not of the order
+// the candidates happen to be scanned in.
+fn best_parts(d: SpellDict, b: SpellBigrams, text: Str, starts: [Int], width: Int,
+              mode: Int) -> [SpellSegment]
+    let n = list.len(starts) - 1
+    if n < 1
+        return []
+    var limit = width
+    if limit > n
+        limit = n
+    if limit < 1
+        limit = n
+    let cells = limit + 1
+    var scores: [Float] = []
+    var backs: [Int] = []
+    for _ in 0..(n + 1) * cells
+        list.push(scores, unreached())
+        list.push(backs, 0)
+    scores[0] = 0.0
+    for j in 1..n + 1
+        var span = 1
+        let most = math.min(limit, j)
+        while span <= most
+            let here = str.slice(text, list.get(starts, j - span, 0),
+                                 list.get(starts, j, 0))
+            if span == j
+                // the whole prefix as one part, and the only path that
+                // reaches back to the start of the text
+                scores[j * cells + span] = part_score(d, b, "", here, mode)
+                span = span + 1
+                continue
+            var best = unreached()
+            var back = 0
+            let prev_at = j - span
+            var before = 1
+            let before_most = math.min(limit, prev_at)
+            while before <= before_most
+                let from = list.get(scores, prev_at * cells + before, unreached())
+                if from > unreached()
+                    let prev_w = str.slice(text,
+                                           list.get(starts, prev_at - before, 0),
+                                           list.get(starts, prev_at, 0))
+                    let sc = from + part_score(d, b, prev_w, here, mode)
+                    if sc > best or sc == best and before > back
+                        best = sc
+                        back = before
+                before = before + 1
+            scores[j * cells + span] = best
+            backs[j * cells + span] = back
+            span = span + 1
+    var chosen = 1
+    var chosen_score = unreached()
+    var span = 1
+    let last_most = math.min(limit, n)
+    while span <= last_most
+        let sc = list.get(scores, n * cells + span, unreached())
+        if sc > chosen_score or sc == chosen_score and span > chosen
+            chosen = span
+            chosen_score = sc
+        span = span + 1
+    var parts: [SpellSegment] = []
+    var p = n
+    var take = chosen
+    while p > 0
+        let w = str.slice(text, list.get(starts, p - take, 0), list.get(starts, p, 0))
+        list.push(parts, part_of(d, w))
+        let back = list.get(backs, p * cells + take, 0)
+        p = p - take
+        take = back
+    list.reverse(parts)
+    parts
+
+// A segmentation value from its parts.
+//
+// The text is the parts' corrections joined by single spaces — what a
+// caller shows — and a part counts as unknown when its correction is
+// not in the dictionary, which for an uncorrected part is the part
+// itself.
+fn segmentation_of(d: SpellDict, parts: [SpellSegment]) -> SpellSegmentation
+    var total = 0.0
+    var unknown = 0
+    var words: [Str] = []
+    for p in parts
+        total = total + p.log_probability
+        list.push(words, p.corrected)
+        if not spelldict.has(d, p.corrected)
+            unknown = unknown + 1
+    SpellSegmentation { parts: parts, text: str.join(words, " "),
+                        log_probability: total, unknown_parts: unknown }
+
+// The part length bound a non-positive argument stands for: the
+// dictionary's longest word, which is the default the reference
+// implementation takes, since no useful part of real text is longer
+// than the longest word the dictionary knows.
+fn part_bound(d: SpellDict, max_part_length: Int) -> Int
+    if max_part_length < 1
+        return d.max_length
+    max_part_length
+
+// A pair and its count, on the way into the table.
+struct PairCount
+    key: Str
+    count: Int
+
+// The table's folding, applied wherever a pair enters or leaves it.
+fn fold_key(k: Str) -> Str
+    ucase.fold(udata.data_full(), k)
+
+// The key a word pair is stored under: the two words folded and joined
+// by one space, so `The cat` and `the cat` are the same pair to a table
+// that never asked about case.
+fn pair_key(first: Str, second: Str) -> Str
+    fold_key(str.join([first, second], " "))
+
+// The pairs of a table, found by bisection: the keys are sorted and the
+// table is large, so a linear scan per lookup is not affordable.
+fn find_pair(keys: [Str], k: Str) -> Int
+    var lo = 0
+    var hi = list.len(keys) - 1
+    while lo <= hi
+        let mid = lo + (hi - lo) / 2
+        let at = list.get(keys, mid, "")
+        if at == k
+            return mid
+        if at < k
+            lo = mid + 1
+        else
+            hi = mid - 1
+    0 - 1
+
+// A term of a phrase and the word it should be, or the term itself when
+// the dictionary has nothing within the bound.
+struct TermFix
+    corrected: Str
+    // The correction's distance from the term.  With no suggestion at
+    // all it is the bound plus one, which is worse than anything the
+    // bound can offer, so a caller comparing two fixes never has to ask
+    // whether one of them was found.
+    distance: Int
+
+// The best correction of one term, or the term itself.
+//
+// The bound is checked by the caller before any of this runs, so the
+// refusal branch is a shape the type system wants rather than a case
+// the search can reach; a term that earns it is kept unchanged.
+fn top_fix(d: SpellDict, u: SpellUserDict, t: Str, max_distance: Int) -> TermFix
+    match spelllook.lookup_with(d, u, t, max_distance, SpellTop)
+        Ok(ss) =>
+            match list.first(ss)
+                Some(s) => TermFix { corrected: s.word, distance: s.distance }
+                None    => TermFix { corrected: t, distance: max_distance + 1 }
+        // cov: skip — correct_compound_with checks the same bound against
+        // the same dictionary first, so lookup_with cannot fail here.
+        Err(_) => TermFix { corrected: t, distance: max_distance + 1 }
+
+// One correction of a term split in two, when the split is cheaper than
+// the term's own correction.
+struct SplitFix
+    // The half as it was written, and the word it should have been.
+    left: Str
+    left_word: Str
+    right: Str
+    right_word: Str
+
+// The split of a term that beats correcting the term whole, or nothing.
+//
+// `whereis` has a correction at distance one — `whereas` — and the
+// split `where` + `is` costs one word boundary and no edits at all, so
+// the split wins; `elove` has a correction at distance one — `love` —
+// and its best split costs two, so it does not.  A split wins a tie,
+// because a split keeps both halves the writer wrote where a correction
+// replaces the word: `limit + 1` is the cost a split has to reach, and
+// `whereis` reaching exactly one is the case that decides it.  Two
+// equally cheap splits are settled by taking the earlier one, so the
+// answer is a function of the input.
+fn best_split(d: SpellDict, u: SpellUserDict, t: Str, max_distance: Int, limit: Int) -> ?SplitFix
+    let cs = str.chars(t)
+    let n = list.len(cs)
+    if n < 2
+        return None
+    var found: ?SplitFix = None
+    var best_cost = limit + 1
+    var p = 1
+    while p < n
+        let l = str.join(list.slice(cs, 0, p), "")
+        let r = str.join(list.slice(cs, p, n), "")
+        let lf = top_fix(d, u, l, max_distance)
+        let rf = top_fix(d, u, r, max_distance)
+        if lf.distance <= max_distance and rf.distance <= max_distance
+            let cost = lf.distance + rf.distance + 1
+            if cost < best_cost
+                best_cost = cost
+                found = Some(SplitFix { left: l, left_word: lf.corrected,
+                                        right: r, right_word: rf.corrected })
+        p = p + 1
+    found
+
+// The terms of a phrase: the runs of text between whitespace.
+//
+// A wrong space is this function's whole subject, so the split is the
+// spaces — and `don't` and `well-known` come out whole because nothing
+// between their letters is whitespace.  Text with no spaces at all is
+// one term: putting the spaces in is `segment`'s question, and
+// answering it here would mean two segmenters to keep in step.
+fn phrase_terms(text: Str) -> [Str]
+    var out: [Str] = []
+    var at = 0 - 1
+    for w in ugrapheme.words(text)
+        if w.kind == WordSpace
+            if at >= 0
+                list.push(out, str.slice(text, at, w.start))
+                at = 0 - 1
+        else
+            if at < 0
+                at = w.start
+    if at >= 0
+        list.push(out, str.slice(text, at, str.len(text)))
+    out
+
+// The corrected words of a phrase.
+//
+// A term that is already a word is kept, a term with a correction is
+// corrected, a term whose two halves are each closer than the term is
+// gives two words, and two terms whose concatenation is closer than
+// they are gives one — which is `toget her` for `together`.
+fn compound_parts(d: SpellDict, u: SpellUserDict, text: Str, max_distance: Int) -> [SpellSegment]
+    let terms = phrase_terms(text)
+    let n = list.len(terms)
+    var out: [SpellSegment] = []
+    var i = 0
+    while i < n
+        let t = list.get(terms, i, "")
+        let fix = top_fix(d, u, t, max_distance)
+        if i + 1 < n
+            let nxt = list.get(terms, i + 1, "")
+            let next_fix = top_fix(d, u, nxt, max_distance)
+            let pair = str.join([t, nxt], "")
+            let joined = top_fix(d, u, pair, max_distance)
+            if joined.distance <= max_distance and joined.distance < fix.distance + next_fix.distance
+                list.push(out, corrected_part(d, pair, joined.corrected))
+                i = i + 2
+                continue
+        match best_split(d, u, t, max_distance, fix.distance)
+            Some(s) =>
+                list.push(out, corrected_part(d, s.left, s.left_word))
+                list.push(out, corrected_part(d, s.right, s.right_word))
+            None    =>
+                list.push(out, corrected_part(d, t, fix.corrected))
+        i = i + 1
+    out
+
+// The two refusals a bound can earn, checked before any work.
+//
+// A bound above three is refused by the dictionary's own params, which
+// never hold one, so `max_distance > d.params.max_distance` is the
+// upper end of the range as well as the index's.
+fn bound_fault(d: SpellDict, max_distance: Int) -> ?SpellFault
+    if max_distance < 0
+        return Some(SpellBadDistance(max_distance))
+    if max_distance > d.params.max_distance
+        return Some(SpellBoundTooLarge(max_distance, d.params.max_distance))
+    None
 
 // One part of a segmentation.
 pub struct SpellSegment
@@ -86,7 +430,8 @@ pub struct SpellSegmentation
 // ```
 pub fn segment(d: SpellDict, text: Str,
                max_part_length: Int) -> Result<SpellSegmentation, SpellFault> []
-    todo("spellcheck-nv.spellseg.segment")
+    Ok(segmentation_of(d, best_parts(d, no_bigrams(), text, cluster_starts(text),
+                                     part_bound(d, max_part_length), 0)))
 
 // The same, using a bigram dictionary as well.
 //
@@ -103,7 +448,8 @@ pub fn segment(d: SpellDict, text: Str,
 // ```
 pub fn segment_with(d: SpellDict, b: SpellBigrams, text: Str,
                     max_part_length: Int) -> Result<SpellSegmentation, SpellFault> []
-    todo("spellcheck-nv.spellseg.segment_with")
+    Ok(segmentation_of(d, best_parts(d, b, text, cluster_starts(text),
+                                     part_bound(d, max_part_length), 1)))
 
 // A word-pair frequency list.
 //
@@ -128,7 +474,7 @@ pub struct SpellBigrams
 //     // : 0
 // ```
 pub fn no_bigrams() -> SpellBigrams []
-    todo("spellcheck-nv.spellseg.no_bigrams")
+    SpellBigrams { pairs: [], counts: [], total: 0 }
 
 // A bigram dictionary from the text of a word-pair list.
 //
@@ -145,7 +491,47 @@ pub fn no_bigrams() -> SpellBigrams []
 //         Err(_) => false
 // ```
 pub fn bigrams_of_lines(text: Str, separator: Str) -> Result<SpellBigrams, SpellFault> []
-    todo("spellcheck-nv.spellseg.bigrams_of_lines")
+    var items: [PairCount] = []
+    var n = 0
+    for raw in str.split_lines(text)
+        n = n + 1
+        let line = str.trim(raw)
+        if line == ""
+            continue
+        if str.starts_with(line, "#")
+            continue
+        // The count is the LAST field.  A pair's words are words, and a
+        // word holds no separator, so everything before the last field
+        // is the pair — which is why `in put 122` on a space-separated
+        // list is the pair `in put` and not the word `in`.
+        let fields = str.split(line, separator)
+        let last = list.len(fields) - 1
+        if last < 1
+            return Err(SpellBadEntry(n, line))
+        let rest = str.trim(list.get(fields, last, ""))
+        let key = str.trim(str.join(list.slice(fields, 0, last), separator))
+        if key == ""
+            return Err(SpellBadEntry(n, line))
+        match str.to_int(rest)
+            None        =>
+                return Err(SpellBadFrequency(key, rest))
+            Some(count) =>
+                if count <= 0
+                    return Err(SpellBadFrequency(key, rest))
+                list.push(items, PairCount { key: fold_key(key), count: count })
+    list.sort(items)
+    var keys: [Str] = []
+    var counts: [Int] = []
+    var total = 0
+    for it in items
+        total = total + it.count
+        let at = list.len(keys) - 1
+        if at >= 0 and list.get(keys, at, "") == it.key
+            counts[at] = list.get(counts, at, 0) + it.count
+            continue
+        list.push(keys, it.key)
+        list.push(counts, it.count)
+    Ok(SpellBigrams { pairs: keys, counts: counts, total: total })
 
 // A pair's count, or 0.
 //
@@ -156,7 +542,10 @@ pub fn bigrams_of_lines(text: Str, separator: Str) -> Result<SpellBigrams, Spell
 //     spellseg.bigram_count(b, a, c)
 // ```
 pub fn bigram_count(b: SpellBigrams, first: Str, second: Str) -> Int []
-    todo("spellcheck-nv.spellseg.bigram_count")
+    let at = find_pair(b.pairs, pair_key(first, second))
+    if at < 0
+        return 0
+    list.get(b.counts, at, 0)
 
 // Correct a phrase whose words may also be split or joined wrongly.
 //
@@ -176,7 +565,7 @@ pub fn bigram_count(b: SpellBigrams, first: Str, second: Str) -> Int []
 // ```
 pub fn correct_compound(d: SpellDict, text: Str,
                         max_distance: Int) -> Result<SpellSegmentation, SpellFault> []
-    todo("spellcheck-nv.spellseg.correct_compound")
+    correct_compound_with(d, spelllook.user_dict(), text, max_distance)
 
 // The same, with a user dictionary overlaid.
 //
@@ -190,7 +579,11 @@ pub fn correct_compound(d: SpellDict, text: Str,
 // ```
 pub fn correct_compound_with(d: SpellDict, u: SpellUserDict, text: Str,
                              max_distance: Int) -> Result<SpellSegmentation, SpellFault> []
-    todo("spellcheck-nv.spellseg.correct_compound_with")
+    match bound_fault(d, max_distance)
+        Some(f) =>
+            return Err(f)
+        None    => ()
+    Ok(segmentation_of(d, compound_parts(d, u, text, max_distance)))
 
 // A word's log probability under the dictionary.
 //
@@ -207,7 +600,14 @@ pub fn correct_compound_with(d: SpellDict, u: SpellUserDict, text: Str,
 //     spellseg.log_probability(d, w)
 // ```
 pub fn log_probability(d: SpellDict, word: Str) -> Float []
-    todo("spellcheck-nv.spellseg.log_probability")
+    let total = dict_total(d)
+    if total < 1
+        return 0.0
+    var count = 1
+    let seen = spelldict.frequency(d, word)
+    if seen > 0
+        count = seen
+    math.log(count as Float / total as Float)
 
 // The segmentation a naive "most dictionary words" rule would give.
 //
@@ -229,7 +629,8 @@ pub fn log_probability(d: SpellDict, word: Str) -> Float []
 // ```
 pub fn naive_word_count(d: SpellDict, text: Str,
                         max_part_length: Int) -> Result<SpellSegmentation, SpellFault> []
-    todo("spellcheck-nv.spellseg.naive_word_count")
+    Ok(segmentation_of(d, best_parts(d, no_bigrams(), text, cluster_starts(text),
+                                     part_bound(d, max_part_length), 2)))
 
 // Whether a segmentation is worth showing.
 //
@@ -244,7 +645,16 @@ pub fn naive_word_count(d: SpellDict, text: Str,
 //     spellseg.is_plausible(s, 2.5)
 // ```
 pub fn is_plausible(s: SpellSegmentation, min_mean_length: Float) -> Bool []
-    todo("spellcheck-nv.spellseg.is_plausible")
+    if s.unknown_parts > 0
+        return false
+    let n = list.len(s.parts)
+    if n < 1
+        return false
+    var total = 0
+    for p in s.parts
+        total = total + list.len(ugrapheme.clusters(p.word))
+    let mean = total as Float / n as Float
+    mean > min_mean_length
 
 // The parts joined by single spaces.
 //
@@ -255,4 +665,7 @@ pub fn is_plausible(s: SpellSegmentation, min_mean_length: Float) -> Bool []
 //     spellseg.joined(s)
 // ```
 pub fn joined(s: SpellSegmentation) -> Str []
-    todo("spellcheck-nv.spellseg.joined")
+    var words: [Str] = []
+    for p in s.parts
+        list.push(words, p.corrected)
+    str.join(words, " ")

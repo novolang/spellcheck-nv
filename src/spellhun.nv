@@ -1,7 +1,5 @@
 // spellhun.nv — the Hunspell `.dic` / `.aff` reader, scoped.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `core`-shaped inside a `host` package: every row here is `[]`.  Both
 // files arrive as text; `spellload` is the `[fs]` half.
 //
@@ -60,6 +58,244 @@
 // preferred where one exists.
 
 use std.list
+use std.math
+use spelldict
+use spellfault
+use ucase
+use udata
+
+// Whether a string is one of Hunspell's whitespace separators.
+fn is_space(c: Str) -> Bool
+    if c == " "
+        return true
+    if c == "\t"
+        return true
+    c == "\r"
+
+// A line with its surrounding whitespace removed.
+//
+// The first line also loses a byte-order mark, which a Windows editor
+// writes and which would otherwise make the file's first option an
+// unrecognised name.
+fn clean_line(raw: Str, n: Int) -> Str
+    let line = str.trim(raw)
+    if n != 1
+        return line
+    if str.starts_with(line, "\u{feff}")
+        return str.trim(str.slice(line, 3, str.len(line)))
+    line
+
+// An optional index, or the fallback it stands for.
+fn at_or(maybe: ?Int, fallback: Int) -> Int
+    match maybe
+        Some(i) => i
+        None    => fallback
+
+// The first whitespace-separated field of a line: the option's own
+// word, in a `.aff`.
+fn option_of(line: Str) -> Str
+    var cut = at_or(str.index(line, " "), str.len(line))
+    let tab = at_or(str.index(line, "\t"), str.len(line))
+    if tab < cut
+        cut = tab
+    str.slice(line, 0, cut)
+
+// The line with its first field removed, trimmed.
+fn after_option(line: Str) -> Str
+    let opt = option_of(line)
+    str.trim(str.slice(line, str.len(opt), str.len(line)))
+
+// The non-empty whitespace-separated fields of a line.  Empty fields
+// are dropped rather than counted, because a `.aff` aligns its columns
+// with runs of spaces and the columns are what the format means.
+fn words_of(text: Str) -> [Str]
+    var out: [Str] = []
+    var from = 0 - 1
+    var i = 0
+    let cs = str.chars(text)
+    let n = list.len(cs)
+    while i <= n
+        var blank = true
+        if i < n
+            blank = is_space(list.get(cs, i, " "))
+        if blank
+            if from >= 0
+                list.push(out, str.join(list.slice(cs, from, i), ""))
+                from = 0 - 1
+        elif from < 0
+            from = i
+        i = i + 1
+    out
+
+// The flag kind a `FLAG` option names.
+fn flag_kind_of(name: Str) -> ?SpellFlagKind
+    let n = ucase.fold(udata.data_full(), name)
+    if n == "char"
+        return Some(SpellFlagChar)
+    if n == "long"
+        return Some(SpellFlagLong)
+    if n == "num"
+        return Some(SpellFlagNum)
+    if n == "utf-8"
+        return Some(SpellFlagUtf8)
+    if n == "utf8"
+        return Some(SpellFlagUtf8)
+    None
+
+// Whether an option line defines an affix rule, of either kind.
+fn is_affix_option(opt: Str) -> Bool
+    if opt == "PFX"
+        return true
+    opt == "SFX"
+
+// Whether a `SET` value is an encoding this reader records without
+// refusing.  The text arrives already decoded — a `Str` is UTF-8 by
+// definition — so this is the value the file names rather than a
+// transcoding this module performs.
+fn known_encoding(name: Str) -> Bool
+    let n = ucase.fold(udata.data_full(), name)
+    if n == "utf-8"
+        return true
+    if n == "utf8"
+        return true
+    n == "iso8859-1"
+
+// How many stem characters an affix's condition consumes: one per
+// literal outside a class and one per class.
+fn condition_units(cc: [Str]) -> Int
+    var n = 0
+    var in_class = false
+    for c in cc
+        if c == "["
+            in_class = true
+            n = n + 1
+        elif c == "]"
+            in_class = false
+        elif not in_class
+            n = n + 1
+    n
+
+// Whether a class holds a character.
+//
+// The class language is `[...]`, `[^...]` and the ASCII ranges inside
+// them — the three shapes the dictionaries in the wild use.  A
+// condition built any other way answers false, so an affix whose
+// condition this reader cannot read is an affix it does not apply,
+// rather than one it applies to the wrong stems.
+fn class_holds(cls: [Str], from: Int, upto: Int, ch: Str) -> Bool
+    var neg = false
+    var i = from
+    if i < upto and list.get(cls, i, "") == "^"
+        neg = true
+        i = i + 1
+    var hit = false
+    while i < upto
+        let c = list.get(cls, i, "")
+        if i + 2 < upto and list.get(cls, i + 1, "") == "-"
+            let hi = list.get(cls, i + 2, "")
+            if ch >= c and ch <= hi
+                hit = true
+        elif c == ch
+            hit = true
+        i = i + 1
+    if neg
+        return not hit
+    hit
+
+// The index of the `]` that closes a class opened before `from`, or -1.
+fn class_close(cc: [Str], from: Int) -> Int
+    for k in from..list.len(cc)
+        if list.get(cc, k, "") == "]"
+            return k
+    0 - 1
+
+// Whether a stem is eligible for an affix.
+//
+// A prefix rule's condition matches the head of the stem and a suffix
+// rule's the tail, which is what Hunspell's pattern means; `.` and an
+// empty condition match every stem.  A condition longer than the stem
+// matches nothing.
+fn condition_ok(af: SpellAffix, w: Str) -> Bool
+    let cond = af.condition
+    if cond == "" or cond == "."
+        return true
+    let cc = str.chars(cond)
+    let wc = str.chars(w)
+    let units = condition_units(cc)
+    if list.len(wc) < units
+        return false
+    var wi = 0
+    if not af.prefix
+        wi = list.len(wc) - units
+    var i = 0
+    while i < list.len(cc)
+        let c = list.get(cc, i, "")
+        if c == "["
+            let close = class_close(cc, i + 1)
+            if close < 0
+                return false
+            if not class_holds(cc, i + 1, close, list.get(wc, wi, ""))
+                return false
+            i = close + 1
+            wi = wi + 1
+        else
+            if list.get(wc, wi, "") != c
+                return false
+            i = i + 1
+            wi = wi + 1
+    true
+
+// Whether an affix's strip fits the stem.  Hunspell leaves the rule
+// unapplied when it does not, and a reader that cut anyway would invent
+// a word.
+fn can_apply(af: SpellAffix, w: Str) -> Bool
+    list.len(str.chars(af.strip)) <= list.len(str.chars(w))
+
+// A stem with one affix rule applied: the strip comes off the end of
+// the stem and the append goes on the end of a suffix or the front of a
+// prefix.
+fn apply_affix(af: SpellAffix, w: Str) -> Str
+    let cs = str.chars(w)
+    let n = list.len(cs)
+    let sn = list.len(str.chars(af.strip))
+    if af.prefix
+        var head: [Str] = [af.append]
+        let body = list.slice(cs, sn, n)
+        return str.join(list.append(head, body), "")
+    var rest = list.slice(cs, 0, n - sn)
+    var tail: [Str] = [af.append]
+    str.join(list.append(rest, tail), "")
+
+// Whether a `.dic` flag is one the `.aff` defines.
+fn defined_flag(a: SpellAff, f: Str) -> Bool
+    if list.contains(a.nosuggest_flags, f)
+        return true
+    for af in a.affixes
+        if af.flag == f
+            return true
+    false
+
+// Whether a cross-product field says yes.
+//
+// Hunspell writes `Y`, and a file that writes anything else is taken to
+// mean no — a reader that guessed would put a prefix and a suffix
+// together that the dictionary said not to.
+fn is_yes(s: Str) -> Bool
+    let f = ucase.fold(udata.data_full(), s)
+    if f == "y"
+        return true
+    f == "1"
+
+// Whether a stem carries one of the affixes' flags.
+fn carries(s: SpellStem, f: Str) -> Bool
+    list.contains(s.flags, f)
+
+// Whether a stem is marked never to be suggested.
+fn is_nosuggest(s: SpellStem, a: SpellAff) -> Bool
+    for f in s.flags
+        if list.contains(a.nosuggest_flags, f)
+            return true
+    false
 
 // How flags are spelled in a `.aff`.
 pub enum SpellFlagKind
@@ -125,7 +361,89 @@ pub struct SpellAff
 //         Err(_) => false
 // ```
 pub fn parse_aff(text: Str) -> Result<SpellAff, SpellFault> []
-    todo("spellcheck-nv.spellhun.parse_aff")
+    var encoding = ""
+    var kind = SpellFlagChar
+    var try_chars = ""
+    var word_chars = ""
+    var nosuggest: [Str] = []
+    var iconv: [Str] = []
+    var oconv: [Str] = []
+    var affixes: [SpellAffix] = []
+    var header: ?SpellAffix = None
+    var saw_affix = false
+    var n = 0
+    for raw in str.split_lines(text)
+        n = n + 1
+        let line = clean_line(raw, n)
+        if line == ""
+            continue
+        if str.starts_with(line, "#")
+            continue
+        let opt = option_of(line)
+        let rest = after_option(line)
+        if opt == "SET"
+            if not known_encoding(rest)
+                return Err(SpellBadEncoding(rest))
+            encoding = rest
+        elif opt == "FLAG"
+            match flag_kind_of(rest)
+                Some(k) =>
+                    // The kind governs the affix lines after it, so a
+                    // file that sets it after one has already been
+                    // misread; a refusal beats a guess.
+                    if saw_affix
+                        return Err(SpellBadEntry(n, line))
+                    kind = k
+                None    =>
+                    return Err(SpellUnsupportedAffix(n, rest))
+        elif opt == "TRY"
+            try_chars = rest
+        elif opt == "WORDCHARS"
+            word_chars = rest
+        elif opt == "NOSUGGEST"
+            for f in split_flags(kind, rest)
+                list.push(nosuggest, f)
+        elif opt == "ICONV"
+            list.push(iconv, rest)
+        elif opt == "OCONV"
+            list.push(oconv, rest)
+        elif is_affix_option(opt)
+            saw_affix = true
+            let f = words_of(rest)
+            if list.len(f) == 3
+                // the header: the flag, whether the affix crosses, and
+                // how many rules follow
+                let flags = split_flags(kind, list.get(f, 0, ""))
+                if list.len(flags) != 1
+                    return Err(SpellBadEntry(n, line))
+                header = Some(SpellAffix { flag: list.get(flags, 0, ""),
+                                           prefix: opt == "PFX",
+                                           cross_product: is_yes(list.get(f, 1, "")),
+                                           strip: "", append: "", condition: "." })
+            elif list.len(f) == 4
+                // one rule of the header's block
+                match header
+                    Some(head) =>
+                        if list.get(f, 0, "") != head.flag
+                            return Err(SpellBadEntry(n, line))
+                        var strip = list.get(f, 1, "")
+                        if strip == "0"
+                            strip = ""
+                        list.push(affixes, SpellAffix { flag: head.flag,
+                                                        prefix: head.prefix,
+                                                        cross_product: head.cross_product,
+                                                        strip: strip,
+                                                        append: list.get(f, 2, ""),
+                                                        condition: list.get(f, 3, "") })
+                    None       =>
+                        return Err(SpellBadEntry(n, line))
+            else
+                return Err(SpellBadEntry(n, line))
+        else
+            return Err(SpellUnsupportedAffix(n, opt))
+    Ok(SpellAff { encoding: encoding, flag_kind: kind, affixes: affixes,
+                  try_chars: try_chars, word_chars: word_chars,
+                  nosuggest_flags: nosuggest, iconv: iconv, oconv: oconv })
 
 // An empty `.aff`: no affixes, single-character flags, UTF-8.
 //
@@ -140,7 +458,9 @@ pub fn parse_aff(text: Str) -> Result<SpellAff, SpellFault> []
 //     // : 0
 // ```
 pub fn empty_aff() -> SpellAff []
-    todo("spellcheck-nv.spellhun.empty_aff")
+    SpellAff { encoding: "UTF-8", flag_kind: SpellFlagChar, affixes: [],
+               try_chars: "", word_chars: "", nosuggest_flags: [],
+               iconv: [], oconv: [] }
 
 // One `.dic` entry: a stem and the flags that apply to it.
 pub struct SpellStem
@@ -162,7 +482,39 @@ pub struct SpellStem
 //         Err(_) => false
 // ```
 pub fn parse_dic(text: Str, a: SpellAff) -> Result<[SpellStem], SpellFault> []
-    todo("spellcheck-nv.spellhun.parse_dic")
+    var out: [SpellStem] = []
+    var n = 0
+    for raw in str.split_lines(text)
+        n = n + 1
+        let line = clean_line(raw, n)
+        if n == 1
+            continue
+        if line == ""
+            continue
+        if str.starts_with(line, "#")
+            continue
+        // The entry is `word` or `word/flags`, and a morphological
+        // field after whitespace is not this reader's to keep.
+        var cut = at_or(str.index(line, " "), str.len(line))
+        let tab = at_or(str.index(line, "\t"), str.len(line))
+        if tab < cut
+            cut = tab
+        let entry = str.slice(line, 0, cut)
+        let slash = at_or(str.index(entry, "/"), str.len(entry))
+        let word = str.slice(entry, 0, slash)
+        if word == ""
+            return Err(SpellBadEntry(n, line))
+        var flags: [Str] = []
+        if slash < str.len(entry)
+            flags = split_flags(a.flag_kind, str.slice(entry, slash + 1, str.len(entry)))
+        for f in flags
+            // A flag the `.aff` does not define is a word the expansion
+            // would silently miss, which is the failure this module
+            // refuses rather than reports.
+            if not defined_flag(a, f)
+                return Err(SpellUnknownFlag(word, f))
+        list.push(out, SpellStem { word: word, flags: flags })
+    Ok(out)
 
 // Expand stems and affixes into a flat word list.
 //
@@ -185,7 +537,16 @@ pub fn parse_dic(text: Str, a: SpellAff) -> Result<[SpellStem], SpellFault> []
 //         Err(_) => false
 // ```
 pub fn expand(stems: [SpellStem], a: SpellAff) -> Result<[Str], SpellFault> []
-    todo("spellcheck-nv.spellhun.expand")
+    var out: [Str] = []
+    for s in stems
+        match expand_stem(s, a)
+            Ok(fs) =>
+                list.append(out, fs)
+            // cov: skip — expand_stem is total, so this arm is unreachable;
+            // it stays because the published signature returns Result.
+            Err(f) =>
+                return Err(f)
+    Ok(out)
 
 // The words one stem expands to, including the stem itself.
 //
@@ -202,7 +563,29 @@ pub fn expand(stems: [SpellStem], a: SpellAff) -> Result<[Str], SpellFault> []
 //         Err(_) => false
 // ```
 pub fn expand_stem(s: SpellStem, a: SpellAff) -> Result<[Str], SpellFault> []
-    todo("spellcheck-nv.spellhun.expand_stem")
+    var out: [Str] = [s.word]
+    var prefixes: [SpellAffix] = []
+    var suffixes: [SpellAffix] = []
+    for af in a.affixes
+        if not carries(s, af.flag)
+            continue
+        if not condition_ok(af, s.word)
+            continue
+        if not can_apply(af, s.word)
+            continue
+        list.push(out, apply_affix(af, s.word))
+        if af.cross_product
+            if af.prefix
+                list.push(prefixes, af)
+            else
+                list.push(suffixes, af)
+    // one-fold plus the cross product, which is what the module header
+    // promises: a prefix on the stem, and a prefix over a suffix when
+    // both rules allow combining
+    for p in prefixes
+        for sf in suffixes
+            list.push(out, apply_affix(sf, apply_affix(p, s.word)))
+    Ok(out)
 
 // The words a `.dic` marks as never to be suggested.
 //
@@ -218,7 +601,11 @@ pub fn expand_stem(s: SpellStem, a: SpellAff) -> Result<[Str], SpellFault> []
 //     list.len(spellhun.nosuggest_words(ss, a))
 // ```
 pub fn nosuggest_words(stems: [SpellStem], a: SpellAff) -> [Str] []
-    todo("spellcheck-nv.spellhun.nosuggest_words")
+    var out: [Str] = []
+    for s in stems
+        if is_nosuggest(s, a)
+            list.push(out, s.word)
+    out
 
 // The language value a `.aff` implies.
 //
@@ -234,7 +621,10 @@ pub fn nosuggest_words(stems: [SpellStem], a: SpellAff) -> [Str] []
 //     spellhun.language_of(a, "en").tag
 // ```
 pub fn language_of(a: SpellAff, tag: Str) -> SpellLanguage []
-    todo("spellcheck-nv.spellhun.language_of")
+    let l = spelldict.language(tag)
+    if a.word_chars == ""
+        return l
+    spelldict.with_word_chars(l, a.word_chars)
 
 // Whether a `.aff` option is one this reader implements.
 //
@@ -250,7 +640,7 @@ pub fn language_of(a: SpellAff, tag: Str) -> SpellLanguage []
 //     // : true
 // ```
 pub fn supports(option: Str) -> Bool []
-    todo("spellcheck-nv.spellhun.supports")
+    list.contains(supported_options(), option)
 
 // Every `.aff` option this reader implements.
 //
@@ -262,7 +652,13 @@ pub fn supports(option: Str) -> Bool []
 //     // : true
 // ```
 pub fn supported_options() -> [Str] []
-    todo("spellcheck-nv.spellhun.supported_options")
+    // The options that have a field in `SpellAff` to arrive in.  Every
+    // other option in the format describes lookup-time behaviour this
+    // package does not have, and the struct is where the scope line is
+    // drawn: an option with nowhere to land is refused by name rather
+    // than dropped, because a word list that is silently short reads
+    // exactly like a correct one.
+    ["FLAG", "ICONV", "NOSUGGEST", "OCONV", "PFX", "SET", "SFX", "TRY", "WORDCHARS"]
 
 // Which options a `.aff` uses that this reader does not implement.
 //
@@ -278,7 +674,24 @@ pub fn supported_options() -> [Str] []
 //     list.len(spellhun.unsupported_in(text))
 // ```
 pub fn unsupported_in(text: Str) -> [Str] []
-    todo("spellcheck-nv.spellhun.unsupported_in")
+    var out: [Str] = []
+    var in_morphology = false
+    for raw in str.split_lines(text)
+        let line = str.trim(raw)
+        if line == ""
+            continue
+        if str.starts_with(line, "#")
+            continue
+        let opt = option_of(line)
+        if in_morphology
+            // A morphological field belongs to the `AM` before it: the
+            // unsupported option is `AM`, once, not each field.
+            continue
+        if opt == "AM"
+            in_morphology = true
+        if not supports(opt)
+            list.push(out, opt)
+    out
 
 // How a flag string is split, given the `.aff`'s `FLAG` setting.
 //
@@ -295,4 +708,26 @@ pub fn unsupported_in(text: Str) -> [Str] []
 //     // : 2
 // ```
 pub fn split_flags(k: SpellFlagKind, text: Str) -> [Str] []
-    todo("spellcheck-nv.spellhun.split_flags")
+    if k == SpellFlagNum
+        var out: [Str] = []
+        for f in str.split(text, ",")
+            let one = str.trim(f)
+            if one != ""
+                list.push(out, one)
+        return out
+    let cs = str.chars(text)
+    let n = list.len(cs)
+    if k == SpellFlagLong
+        // two characters to a flag, which is what a dictionary with
+        // more than sixty affix rules needs and what a reader that
+        // assumed one character misreads
+        var out: [Str] = []
+        var i = 0
+        while i < n
+            list.push(out, str.join(list.slice(cs, i, math.min(i + 2, n)), ""))
+            i = i + 2
+        return out
+    var out: [Str] = []
+    for c in cs
+        list.push(out, c)
+    out

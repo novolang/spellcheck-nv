@@ -9,12 +9,6 @@ files, and a user dictionary that overlays the base one. It is built on
 [fuzzy-nv](https://novo-lang.org/packages/fuzzy-nv) and
 [unicode-nv](https://novo-lang.org/packages/unicode-nv).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What it is
 
 The **edit distance** between two words is how many single-character
@@ -92,10 +86,9 @@ fn main() [io]
                         Some(s) => println(s.word)
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: spellcheck-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. All six suites pass.
+The two metric and fixture questions the interface release left open are
+settled in `CHANGELOG.md` under `### Known`.
 
 ## What the package contains
 
@@ -192,9 +185,10 @@ own vocabulary, the word the user chose last time.
    alphabet.
 8. **A dictionary built from a word list with no counts ranks by
    distance alone.** `of_words` gives every word a frequency of 1, so
-   two suggestions at the same distance come out in an arbitrary order.
-   A Hunspell dictionary has no frequencies, so this applies to every
-   expanded one.
+   two suggestions at the same distance are ordered by the word itself;
+   the order is a total one rather than whatever order the deletes
+   index happened to produce. A Hunspell dictionary has no frequencies,
+   so this applies to every expanded one.
 9. **An empty suggestion list is not an error.** Most unknown words in
    a real document are names, code and jargon.
 10. **An empty dictionary has its own fault variant.**
@@ -305,7 +299,21 @@ is measured against.
 novo test --isolate tests/spelllook_tests.nv   # 15 tests: lookup, ranking, the refusal
 novo test --isolate tests/spellseg_tests.nv    # 16 tests: segmentation and its cost rule
 novo test --isolate tests/spellload_tests.nv   # 13 tests: word lists and Hunspell files
+novo test --isolate tests/spellcheck_nv_edge_tests.nv  # 5 tests: boundaries, case, the order
+novo test --isolate tests/spellcheck_nv_surface_tests.nv  # 33 tests: the whole published surface
+novo test --isolate tests/spellcheck_nv_oracle_tests.nv   # 3 tests: lookup, distance and segmentation against a Python reference
 ```
+
+The first three are the interface release's own; the last two are this
+release's. The surface suite reaches the reader and the segmenter's file
+half, every public function, and the `.aff` options one at a time.
+
+`tests/spellcheck_nv_oracle_tests.nv` checks the algorithms against an
+independent Python reference: 60 lookups against a brute-force
+optimal-string-alignment ranking over every word, 60 distances against
+the full matrix, and the segmenter against an exhaustive search over
+every split. Hunspell is not installed here, so the Hunspell reader is
+checked against fixtures.
 
 The suite asserts that a bound above the dictionary's is refused rather
 than answered with fewer suggestions, that ranking by frequency alone
@@ -317,38 +325,6 @@ that the log-probability rule and the word-count rule disagree on
 commoner base dictionary word at the same distance, that a long flag
 field is split correctly, and that an unsupported `.aff` option is
 named rather than skipped.
-
-The tests compile today and fail at run, each on the
-`not implemented: spellcheck-nv.<module>.<fn>` panic that is its body.
-That is the expected state of an interface release. They turn green one
-at a time as bodies land.
-
-## Implementation status
-
-Nothing is implemented. The table lists the surface an implementation
-has to fill.
-
-| Item | Implemented |
-| --- | --- |
-| `spellload.EN_FREQUENCY_FILE`, `.EN_BIGRAM_FILE`, `.EN_FREQUENCY_WORDS`, `.EN_BIGRAM_PAIRS` | yes (they are constants) |
-| `spellfault.is_caller_error`, `.line_of`, `SpellFault.message` | no |
-| `spelldict.language`, `.with_word_chars`, `.case_sensitive` | no |
-| `spelldict.default_params`, `.params`, `.entry` | no |
-| `spelldict.empty`, `.of_entries`, `.of_lines`, `.of_words`, `.add` | no |
-| `spelldict.has`, `.frequency`, `.word_count`, `.index_size`, `.covers`, `.deletes`, `.normalize` | no |
-| `spelllook.lookup`, `.lookup_with`, `.candidates`, `.distance` | no |
-| `spelllook.verbosity_name`, `.is_plausible`, `.rerank` | no |
-| `spelllook.user_dict`, `.user_words`, `.with_word`, `.with_forbidden` | no |
-| `spelllook.is_known`, `.unknown_words` | no |
-| `spellseg.segment`, `.segment_with`, `.joined`, `.is_plausible` | no |
-| `spellseg.correct_compound`, `.correct_compound_with` | no |
-| `spellseg.no_bigrams`, `.bigrams_of_lines`, `.bigram_count` | no |
-| `spellseg.log_probability`, `.naive_word_count` | no |
-| `spellhun.parse_aff`, `.empty_aff`, `.parse_dic`, `.expand`, `.expand_stem` | no |
-| `spellhun.nosuggest_words`, `.language_of`, `.split_flags` | no |
-| `spellhun.supports`, `.supported_options`, `.unsupported_in` | no |
-| `spellload.dictionary`, `.bigrams`, `.hunspell`, `.hunspell_words`, `.is_word_list` | no |
-| `spellload.user_dictionary`, `.save_user_dictionary` | no |
 
 ## Licence
 

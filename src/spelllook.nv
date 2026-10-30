@@ -1,7 +1,5 @@
 // spelllook.nv — the lookup, and the order suggestions come back in.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `core`-shaped inside a `host` package: every row here is `[]`.  A
 // correction is a hash probe and some arithmetic over a dictionary the
 // caller already holds, so `tests/spelllook_tests.nv` corrects a
@@ -28,8 +26,296 @@
 
 use std.list
 use fuzzydist
+use ucase
+use udata
+use ugrapheme
+use spelldict
+use spellfault
 
-// How many suggestions a lookup answers.
+// The word ordering, the same one `spelldict` stores its words in: the
+// third key of every tie, so a suggestion list is reproducible.
+fn cmp_word(a: Str, b: Str) -> Int
+    if a < b
+        return 0 - 1
+    if a > b
+        return 1
+    0
+
+// Distance first, then frequency, then the word itself.  The last key
+// is what makes the order STABLE: two candidates at the same distance
+// and the same count would otherwise come out in whatever order the
+// index happened to produce, which changes when the index changes.
+fn cmp_suggestion(a: SpellSuggestion, b: SpellSuggestion) -> Int
+    if a.distance != b.distance
+        return a.distance - b.distance
+    if a.count != b.count
+        return b.count - a.count
+    cmp_word(a.word, b.word)
+
+fn sugg_at(ss: [SpellSuggestion], i: Int) -> SpellSuggestion
+    list.get(ss, i, SpellSuggestion { word: "", distance: 0, count: 0 })
+
+fn str_at(xs: [Str], i: Int) -> Str
+    list.get(xs, i, "")
+
+// Insertion by hand, because a re-rank sorts by a score the library's
+// sort cannot see and the lists a caller re-ranks are short.
+fn insert_sugg(xs: [SpellSuggestion], at: Int, v: SpellSuggestion) -> [SpellSuggestion]
+    var out: [SpellSuggestion] = []
+    if at >= list.len(xs)
+        list.append(out, xs)
+        list.push(out, v)
+        return out
+    list.append(out, list.slice(xs, 0, at))
+    list.push(out, v)
+    list.append(out, list.slice(xs, at, list.len(xs)))
+    out
+
+fn insert_int(xs: [Int], at: Int, v: Int) -> [Int]
+    var out: [Int] = []
+    if at >= list.len(xs)
+        list.append(out, xs)
+        list.push(out, v)
+        return out
+    list.append(out, list.slice(xs, 0, at))
+    list.push(out, v)
+    list.append(out, list.slice(xs, at, list.len(xs)))
+    out
+
+// The caller's score first, and the published order behind it, so two
+// suggestions the caller cannot tell apart keep a predictable order
+// rather than the order the caller happened to pass them in.
+fn rerank_before(sc: Int, s: SpellSuggestion, osc: Int, o: SpellSuggestion) -> Bool
+    if sc != osc
+        return sc > osc
+    if s.distance != o.distance
+        return s.distance < o.distance
+    if s.count != o.count
+        return s.count > o.count
+    cmp_word(s.word, o.word) < 0
+
+// Binary search over the dictionary's sorted delete keys.
+fn find_key(keys: [Str], k: Str) -> Int
+    var lo = 0
+    var hi = list.len(keys) - 1
+    while lo <= hi
+        let mid = lo + (hi - lo) / 2
+        let at = str_at(keys, mid)
+        if at == k
+            return mid
+        if at < k
+            lo = mid + 1
+        else
+            hi = mid - 1
+    0 - 1
+
+// The dictionary's own folding, through the call `spelldict` publishes
+// for it.
+fn folded(d: SpellDict, w: Str) -> Str
+    spelldict.normalize(d, udata.data_full(), w)
+
+// A bound a lookup cannot honour, or `None`.
+fn bound_fault(d: SpellDict, max_distance: Int) -> ?SpellFault
+    if max_distance < 0
+        return Some(SpellBadDistance(max_distance))
+    if max_distance > d.params.max_distance
+        return Some(SpellBoundTooLarge(max_distance, d.params.max_distance))
+    None
+
+// Sorted indices, deduplicated.  A word is reached through several of
+// its own deletes, so the same index arrives more than once.
+fn sorted_unique_ints(xs: [Int]) -> [Int]
+    var sorted = list.clone(xs)
+    list.sort_by(sorted, (a, b) => a - b)
+    var uniq: [Int] = []
+    for v in sorted
+        if list.len(uniq) == 0 or list.get(uniq, list.len(uniq) - 1, 0) != v
+            list.push(uniq, v)
+    uniq
+
+// The unverified answers: every indexed word sharing a delete with the
+// query, as raw dictionary words.
+fn candidate_words(d: SpellDict, f: Str, max_distance: Int) -> [Str]
+    var hits: [Int] = []
+    for k in spelldict.deletes(d.params, f)
+        let at = find_key(d.delete_keys, k)
+        if at < 0
+            continue
+        for wi in list.get(d.delete_words, at, [])
+            list.push(hits, wi)
+    var out: [Str] = []
+    for i in sorted_unique_ints(hits)
+        list.push(out, str_at(d.words, i))
+    out
+
+// The verified answers, in the published order, still in the
+// dictionary's own case.
+fn raw_suggestions(d: SpellDict, f: Str, max_distance: Int) -> [SpellSuggestion]
+    var out: [SpellSuggestion] = []
+    for c in candidate_words(d, f, max_distance)
+        match fuzzydist.osa_within(f, c, max_distance)
+            Some(n) =>
+                list.push(out, SpellSuggestion { word: c, distance: n,
+                                                 count: spelldict.frequency(d, c) })
+            None    => ()
+    list.sort_by(out, cmp_suggestion)
+    out
+
+// The case shape of the word that was typed: 2 all caps, 1 an initial
+// capital, 0 anything else.  A checker that answered `the` for `Teh`
+// would be telling the user to retype the sentence.
+fn case_shape(u: UniData, w: Str, tag: Str) -> Int
+    if ucase_upper(u, w, tag) == w and ucase_lower(u, w, tag) != w
+        return 2
+    let cs = str.chars(w)
+    if list.len(cs) == 0
+        return 0
+    let first = str_at(cs, 0)
+    let rest = str.join(list.slice(cs, 1, list.len(cs)), "")
+    if ucase_upper(u, first, tag) == first and ucase_lower(u, first, tag) != first
+        if ucase_lower(u, rest, tag) == rest
+            return 1
+    0
+
+fn ucase_upper(u: UniData, w: Str, tag: Str) -> Str
+    ucase.to_upper(u, w, tag)
+
+fn ucase_lower(u: UniData, w: Str, tag: Str) -> Str
+    ucase.to_lower(u, w, tag)
+
+// The dictionary's word in the case the caller typed.
+fn recase(u: UniData, shape: Int, w: Str, tag: Str) -> Str
+    if shape == 2
+        return ucase.to_upper(u, w, tag)
+    if shape == 1
+        return ucase.to_title(u, w, tag)
+    w
+
+// The two groups merged, the overlay winning every tie: a word the
+// caller taught the checker outranks a dictionary word that happens to
+// be commoner.
+fn merge_groups(over: [SpellSuggestion], base: [SpellSuggestion]) -> [SpellSuggestion]
+    var out: [SpellSuggestion] = []
+    var i = 0
+    var j = 0
+    while i < list.len(over) and j < list.len(base)
+        let a = sugg_at(over, i)
+        let b = sugg_at(base, j)
+        if a.distance <= b.distance
+            list.push(out, a)
+            i = i + 1
+        else
+            list.push(out, b)
+            j = j + 1
+    list.append(out, list.slice(over, i, list.len(over)))
+    list.append(out, list.slice(base, j, list.len(base)))
+    out
+
+fn apply_verbosity(ss: [SpellSuggestion], v: SpellVerbosity) -> [SpellSuggestion]
+    if list.len(ss) == 0
+        return list.clone(ss)
+    match v
+        SpellTop     => list.slice(ss, 0, 1)
+        SpellAll     => list.clone(ss)
+        SpellClosest =>
+            let nearest = sugg_at(ss, 0).distance
+            var out: [SpellSuggestion] = []
+            var i = 0
+            while i < list.len(ss)
+                let at = sugg_at(ss, i)
+                if at.distance != nearest
+                    break
+                list.push(out, at)
+                i = i + 1
+            out
+
+// The user's own count for a word, which is what a suggestion from the
+// overlay carries.
+fn overlay_count(d: SpellDict, u: SpellUserDict, f: Str) -> Int
+    var total = 0
+    for e in u.added
+        if folded(d, e.word) == f
+            total = total + e.count
+    total
+
+// The words the caller banned, folded the way everything else is, so a
+// ban on `Novo` bans `novo`.
+fn is_forbidden(d: SpellDict, u: SpellUserDict, f: Str) -> Bool
+    for w in u.forbidden
+        if folded(d, w) == f
+            return true
+    false
+
+// The user's own words as the index would hold them, deduplicated.
+fn overlay_words(d: SpellDict, u: SpellUserDict) -> [Str]
+    var out: [Str] = []
+    for e in u.added
+        let f = folded(d, e.word)
+        if str.is_empty(f)
+            continue
+        if is_forbidden(d, u, f)
+            continue
+        if list.contains(out, f)
+            continue
+        list.push(out, f)
+    out
+
+// Whether the segment is made of the language's inside-a-word
+// characters, which is what makes `well-known` one word where UAX #29
+// finds three segments.
+fn all_word_chars(l: SpellLanguage, piece: Str) -> Bool
+    if str.is_empty(piece)
+        // cov: skip — the one call site slices a UAX #29 segment, and a
+        // segment is never empty, so no text reaches this guard.
+        return false
+    for c in str.chars(piece)
+        if not str.contains(l.word_chars, c)
+            return false
+    true
+
+fn word_kind(k: UniWordKind) -> Bool
+    match k
+        WordLetters => true
+        WordNumeric => true
+        _           => false
+
+// The words of a text, with where they are.
+//
+// UAX #29 supplies the boundaries — that is why `unicode-nv` is a
+// dependency and why `don't` and `café` come out whole — and two rules
+// sit on top of it.  A run of `word_chars` between two words is inside
+// the word, so `well-known` is one word rather than `well`, `-` and
+// `known`.  And a script UAX #29 gives no joining rule — Han, Hiragana
+// — comes out one segment per character, which is left alone: text
+// with no spaces is `spellseg`'s question, not this one's.
+fn word_tokens(l: SpellLanguage, text: Str) -> [SpellSpan]
+    let segs = ugrapheme.words(text)
+    let n = list.len(segs)
+    var out: [SpellSpan] = []
+    var i = 0
+    while i < n
+        let w = list.get(segs, i, UniWord { kind: WordSpace, start: 0, end: 0 })
+        if not word_kind(w.kind)
+            i = i + 1
+            continue
+        var start = w.start
+        var end = w.end
+        var j = i + 1
+        while j + 1 < n
+            let mid = list.get(segs, j, UniWord { kind: WordSpace, start: 0, end: 0 })
+            let nxt = list.get(segs, j + 1, UniWord { kind: WordSpace, start: 0, end: 0 })
+            if mid.kind != WordOther
+                break
+            if not word_kind(nxt.kind)
+                break
+            if not all_word_chars(l, str.slice(text, mid.start, mid.end))
+                break
+            end = nxt.end
+            j = j + 2
+        list.push(out, SpellSpan { start: start, end: end,
+                                   word: str.slice(text, start, end) })
+        i = j
+    out
 //
 // SymSpell's own three, kept because they are three genuinely
 // different questions rather than a limit.
@@ -55,7 +341,10 @@ pub enum SpellVerbosity
 //     // : closest
 // ```
 pub fn verbosity_name(v: SpellVerbosity) -> Str []
-    todo("spellcheck-nv.spelllook.verbosity_name")
+    match v
+        SpellTop     => "top"
+        SpellClosest => "closest"
+        SpellAll     => "all"
 
 // One suggestion.
 pub struct SpellSuggestion
@@ -91,7 +380,19 @@ pub struct SpellSuggestion
 // ```
 pub fn lookup(d: SpellDict, word: Str, max_distance: Int,
               v: SpellVerbosity) -> Result<[SpellSuggestion], SpellFault> []
-    todo("spellcheck-nv.spelllook.lookup")
+    match bound_fault(d, max_distance)
+        Some(f) =>
+            return Err(f)
+        None    => ()
+    let u = udata.data_full()
+    let f = folded(d, word)
+    let shape = case_shape(u, word, d.language.tag)
+    let raw = raw_suggestions(d, f, max_distance)
+    var out: [SpellSuggestion] = []
+    for s in raw
+        list.push(out, SpellSuggestion { word: recase(u, shape, s.word, d.language.tag),
+                                         distance: s.distance, count: s.count })
+    Ok(apply_verbosity(out, v))
 
 // Correct one word against a dictionary and a user dictionary
 // together.
@@ -111,7 +412,35 @@ pub fn lookup(d: SpellDict, word: Str, max_distance: Int,
 // ```
 pub fn lookup_with(d: SpellDict, u: SpellUserDict, word: Str, max_distance: Int,
                    v: SpellVerbosity) -> Result<[SpellSuggestion], SpellFault> []
-    todo("spellcheck-nv.spelllook.lookup_with")
+    match bound_fault(d, max_distance)
+        Some(f) =>
+            return Err(f)
+        None    => ()
+    let uni = udata.data_full()
+    let f = folded(d, word)
+    let shape = case_shape(uni, word, d.language.tag)
+    let over_words = overlay_words(d, u)
+    var over: [SpellSuggestion] = []
+    for ow in over_words
+        match fuzzydist.osa_within(f, ow, max_distance)
+            Some(n) =>
+                list.push(over, SpellSuggestion { word: recase(uni, shape, ow, d.language.tag),
+                                                  distance: n,
+                                                  count: overlay_count(d, u, ow) })
+            None    => ()
+    list.sort_by(over, cmp_suggestion)
+    var base: [SpellSuggestion] = []
+    for s in raw_suggestions(d, f, max_distance)
+        if list.contains(over_words, s.word)
+            continue
+        // A forbidden word is forbidden wherever it came from: the
+        // field's own sentence is "even when the base dictionary has
+        // them", so the ban is applied to both groups.
+        if is_forbidden(d, u, s.word)
+            continue
+        list.push(base, SpellSuggestion { word: recase(uni, shape, s.word, d.language.tag),
+                                          distance: s.distance, count: s.count })
+    Ok(apply_verbosity(merge_groups(over, base), v))
 
 // A user dictionary: words added, and words told never to suggest.
 //
@@ -141,7 +470,7 @@ pub struct SpellUserDict
 //     // : 0
 // ```
 pub fn user_dict() -> SpellUserDict []
-    todo("spellcheck-nv.spelllook.user_dict")
+    SpellUserDict { added: [], forbidden: [] }
 
 // A user dictionary from words.
 //
@@ -153,7 +482,10 @@ pub fn user_dict() -> SpellUserDict []
 //     // : 2
 // ```
 pub fn user_words(words: [Str]) -> SpellUserDict []
-    todo("spellcheck-nv.spelllook.user_words")
+    var added: [SpellEntry] = []
+    for w in words
+        list.push(added, SpellEntry { word: w, count: 1 })
+    SpellUserDict { added: added, forbidden: [] }
 
 // The same user dictionary with one more word.
 //
@@ -164,7 +496,9 @@ pub fn user_words(words: [Str]) -> SpellUserDict []
 //     spelllook.with_word(u, w)
 // ```
 pub fn with_word(u: SpellUserDict, word: Str) -> SpellUserDict []
-    todo("spellcheck-nv.spelllook.with_word")
+    var added = list.clone(u.added)
+    list.push(added, SpellEntry { word: word, count: 1 })
+    SpellUserDict { added: added, forbidden: u.forbidden }
 
 // The same user dictionary with a word that must never be suggested.
 //
@@ -175,7 +509,9 @@ pub fn with_word(u: SpellUserDict, word: Str) -> SpellUserDict []
 //     spelllook.with_forbidden(u, w)
 // ```
 pub fn with_forbidden(u: SpellUserDict, word: Str) -> SpellUserDict []
-    todo("spellcheck-nv.spelllook.with_forbidden")
+    var banned = list.clone(u.forbidden)
+    list.push(banned, word)
+    SpellUserDict { added: u.added, forbidden: banned }
 
 // Whether a word is known to the base dictionary or the overlay.
 //
@@ -190,7 +526,9 @@ pub fn with_forbidden(u: SpellUserDict, word: Str) -> SpellUserDict []
 //     spelllook.is_known(d, u, w)
 // ```
 pub fn is_known(d: SpellDict, u: SpellUserDict, word: Str) -> Bool []
-    todo("spellcheck-nv.spelllook.is_known")
+    if spelldict.has(d, word)
+        return true
+    list.contains(overlay_words(d, u), folded(d, word))
 
 // Every word of a text that is not known, with where it is.
 //
@@ -208,7 +546,12 @@ pub fn is_known(d: SpellDict, u: SpellUserDict, word: Str) -> Bool []
 // ```
 pub fn unknown_words(d: SpellDict, u: SpellUserDict,
                      text: Str) -> Result<[SpellSpan], SpellFault> []
-    todo("spellcheck-nv.spelllook.unknown_words")
+    var out: [SpellSpan] = []
+    for span in word_tokens(d.language, text)
+        if is_known(d, u, span.word)
+            continue
+        list.push(out, span)
+    Ok(out)
 
 // One word's position in a text.
 pub struct SpellSpan
@@ -233,7 +576,10 @@ pub struct SpellSpan
 //     spelllook.is_plausible(s, w, 0.5)
 // ```
 pub fn is_plausible(s: SpellSuggestion, word: Str, ratio: Float) -> Bool []
-    todo("spellcheck-nv.spelllook.is_plausible")
+    let n = list.len(str.chars(word))
+    if n == 0
+        return false
+    (s.distance as Float / n as Float) < ratio
 
 // The suggestions re-sorted by a caller's own score.
 //
@@ -252,7 +598,20 @@ pub fn is_plausible(s: SpellSuggestion, word: Str, ratio: Float) -> Bool []
 // ```
 pub fn rerank(ss: [SpellSuggestion], word: Str,
               score: fn(SpellSuggestion, Str) -> Int) -> [SpellSuggestion] []
-    todo("spellcheck-nv.spelllook.rerank")
+    var out: [SpellSuggestion] = []
+    var out_scores: [Int] = []
+    for s in ss
+        let sc = score(s, word)
+        var pos = list.len(out)
+        var k = 0
+        while k < list.len(out)
+            if rerank_before(sc, s, list.get(out_scores, k, 0), sugg_at(out, k))
+                pos = k
+                break
+            k = k + 1
+        out = insert_sugg(out, pos, s)
+        out_scores = insert_int(out_scores, pos, sc)
+    out
 
 // The distance between two words, bounded.
 //
@@ -269,7 +628,8 @@ pub fn rerank(ss: [SpellSuggestion], word: Str,
 //         None    => -1
 // ```
 pub fn distance(d: SpellDict, a: Str, b: Str, max: Int) -> ?Int []
-    todo("spellcheck-nv.spelllook.distance")
+    let u = udata.data_full()
+    fuzzydist.osa_within(spelldict.normalize(d, u, a), spelldict.normalize(d, u, b), max)
 
 // The candidates the deletes index produces, before verification.
 //
@@ -287,4 +647,11 @@ pub fn distance(d: SpellDict, a: Str, b: Str, max: Int) -> ?Int []
 //         Err(_) => 0
 // ```
 pub fn candidates(d: SpellDict, word: Str, max_distance: Int) -> Result<[Str], SpellFault> []
-    todo("spellcheck-nv.spelllook.candidates")
+    match bound_fault(d, max_distance)
+        Some(f) =>
+            return Err(f)
+        None    => ()
+    let f = folded(d, word)
+    if str.is_empty(f)
+        return Ok([])
+    Ok(candidate_words(d, f, max_distance))

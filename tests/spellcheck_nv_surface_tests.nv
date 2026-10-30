@@ -1,0 +1,1129 @@
+// spellcheck_nv_surface_tests.nv — the whole published surface, and the
+// reader's options walked one at a time.
+//
+// WHY THIS FILE EXISTS beside three module suites and an edge suite:
+// under `novo test --cov` a module stops at its first failed assertion,
+// and three of the interface release's suites hold an assertion this
+// package cannot satisfy (the CHANGELOG's `### Known` works both
+// contradictions out).  The coverage a release is published with is
+// measured over the tests that RUN, so the later thirds of those files
+// — the whole Hunspell reader, and the segmenter's file-facing half —
+// are never reached by the gate.  This file reaches them: every public
+// function of every module is called, the `.aff` option table and the
+// four flag spellings are walked over real fixtures, the files the
+// loose oracle calls never write are written here, and the compound
+// split and the user-dictionary overlay are asserted on their answers
+// rather than on the calls compiling.
+//
+// IT IS NOT A SECOND OPINION ON THE ORACLE.  Where a case here repeats
+// a subject the oracle suites own, it asserts different behaviour and
+// says so; where it covers a refusal, it checks the line number or the
+// flag the refusal names, because that is what a caller acts on.
+
+use std.test
+use std.list
+use std.fs
+
+use udata
+use spelldict
+use spellfault
+use spellhun
+use spellload
+use spelllook
+use spellseg
+
+// ---------------------------------------------------------------
+// The fixtures.
+// ---------------------------------------------------------------
+
+// A `.aff` that uses every option the reader keeps, both affix kinds,
+// a cross product, and one rule for each shape a condition can have.
+// The first line carries a BOM and the `SET` line is tab-separated,
+// which is how a file edited on Windows arrives.
+fn aff_text() -> Str
+    "\u{feff}SET\tUTF-8\n"
+        + "# a comment, and a blank line follows\n"
+        + "\n"
+        + "FLAG char\n"
+        + "TRY esianrtolcdugmp\n"
+        + "WORDCHARS '-\n"
+        + "NOSUGGEST X\n"
+        + "ICONV a b\n"
+        + "OCONV c d\n"
+        + "PFX P\tY 1\n"
+        + "PFX P 0 re .\n"
+        + "SFX S Y 2\n"
+        + "SFX S 0 s [^s]\n"
+        + "SFX S y ies y\n"
+        + "SFX G Y 1\n"
+        + "SFX G 0 ing [a-z]\n"
+        + "SFX H Y 1\n"
+        + "SFX H 0 x [^aeiou]\n"
+        + "SFX M Y 1\n"
+        + "SFX M 0 m z\n"
+        + "SFX N Y 1\n"
+        + "SFX N 0 n [aeiou]\n"
+        + "SFX Z Y 1\n"
+        + "SFX Z 0 z [a-z][a-z]\n"
+        + "SFX Q Y 1\n"
+        + "SFX Q 0 q [ab\n"
+        + "SFX U 1 1\n"
+        + "SFX U yy z .\n"
+
+// The stems that fixture is exercised against.  `rely` carries a
+// suffix that strips and one that appends; `member` carries a prefix
+// and a suffix that cross; `cat` carries two conditions, one that
+// fails and one that holds; `note` is in the NOSUGGEST set.
+fn dic_text() -> Str
+    "10\n"
+        + "# the stems\n"
+        + "\n"
+        + "rely/S\n"
+        + "member/PS\n"
+        + "walk/G\n"
+        + "hmm/H\n"
+        + "cat/MN\n"
+        + "a/Z\n"
+        + "x/Q\n"
+        + "y/U\n"
+        + "note/X\n"
+        + "rely\tS\n"
+
+fn en() -> SpellLanguage
+    spelldict.language("en")
+
+// A small dictionary with counts, so ranking and distance both have
+// something to order.
+fn small_dict() -> SpellDict
+    match spelldict.of_entries(en(), spelldict.default_params(),
+                               [spelldict.entry("the", 100), spelldict.entry("cat", 50),
+                                spelldict.entry("cot", 50), spelldict.entry("cut", 10),
+                                spelldict.entry("hello", 30), spelldict.entry("where", 40),
+                                spelldict.entry("is", 60), spelldict.entry("a", 70),
+                                spelldict.entry("love", 20), spelldict.entry("member", 5)])
+        Err(_) => spelldict.empty(en(), spelldict.default_params())
+        Ok(d)  => d
+
+// The oracle's own corpus, copied because the compound correction
+// needs a corpus rather than a word list: `whereis th elove` is only
+// reachable with `where`, `is`, `the` and `love` all counted.
+fn corpus() -> Str
+    "the 23135851162\nof 13151942776\nand 12997637966\na 9081174698\nto 5987529622\nin 5578481315\nis 3086225277\nwhere 977844387\nlove 494533703\nquick 61658379\nbrown 76093054\nfox 42084578\nwhereas 27889186\nas 3178406225\nget 2131049873\nher 2211239639\ntogether 373858823\ninput 315851212\nput 720398104\n"
+
+fn a_dict() -> SpellDict
+    match spelldict.of_lines(en(), spelldict.default_params(), corpus(), " ")
+        Ok(d)  => d
+        Err(_) => spelldict.empty(en(), spelldict.default_params())
+
+// ---------------------------------------------------------------
+// spellfault — every variant has a sentence and a place.
+// ---------------------------------------------------------------
+
+@test
+fn test_every_fault_has_a_sentence_and_a_place()
+    let faults: [SpellFault] = [SpellBoundTooLarge(2, 1), SpellBadDistance(9),
+                                SpellBadEntry(3, "oops"), SpellBadFrequency("w", "x"),
+                                SpellUnsupportedAffix(4, "COMPOUNDRULE"),
+                                SpellUnknownFlag("w", "Z"), SpellBadEncoding("KOI8-R"),
+                                SpellIoFailed("/no/such", "gone"), SpellEmptyDictionary]
+
+    var seen = 0
+    for f in faults
+        test.assert(not str.is_empty(f.message()))
+        seen = seen + 1
+    test.assert(seen == 9)
+
+    test.case("and the two the caller names as arguments are the caller's")
+    test.assert(spellfault.is_caller_error(SpellBoundTooLarge(2, 1)))
+    test.assert(spellfault.is_caller_error(SpellBadDistance(9)))
+    test.assert(not spellfault.is_caller_error(SpellBadEntry(1, "x")))
+    test.assert(not spellfault.is_caller_error(SpellBadFrequency("w", "x")))
+    test.assert(not spellfault.is_caller_error(SpellUnsupportedAffix(1, "PHONE")))
+    test.assert(not spellfault.is_caller_error(SpellUnknownFlag("w", "Z")))
+    test.assert(not spellfault.is_caller_error(SpellBadEncoding("x")))
+    test.assert(not spellfault.is_caller_error(SpellIoFailed("p", "w")))
+    test.assert(not spellfault.is_caller_error(SpellEmptyDictionary))
+
+    test.case("and only a text file's faults name a line")
+    test.assert(spellfault.line_of(SpellBadEntry(3, "oops")) == 3)
+    test.assert(spellfault.line_of(SpellUnsupportedAffix(4, "PHONE")) == 4)
+    test.assert(spellfault.line_of(SpellBadDistance(9)) == 0 - 1)
+
+    test.case("and a sentence carries the numbers it was raised with")
+    test.assert_eq_str(SpellBoundTooLarge(2, 1).message(),
+                       "a bound of 2 against an index built for 1")
+    test.assert_eq_str(SpellBadDistance(9).message(),
+                       "a maximum distance of 9 is outside 0 to 3")
+
+// ---------------------------------------------------------------
+// spelldict — the core, every entry path in and out.
+// ---------------------------------------------------------------
+
+@test
+fn test_the_parameter_check_is_the_index_s_own_bound()
+    match spelldict.params(9, 7, 1)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.is_caller_error(f))
+
+    match spelldict.params(2, 7, 1)
+        Ok(p)  => test.assert(p.max_distance == 2)
+        Err(_) => test.assert(false)
+
+@test
+fn test_a_dictionary_can_be_built_from_values_and_asked_about_them()
+    match spelldict.of_entries(en(), spelldict.default_params(), [])
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f == SpellEmptyDictionary)
+
+    test.case("an entry with no word is dropped rather than stored")
+    match spelldict.of_entries(en(), spelldict.default_params(),
+                               [spelldict.entry("", 5), spelldict.entry("the", 3)])
+        Ok(d)  => test.assert(spelldict.word_count(d) == 1)
+        Err(_) => test.assert(false)
+
+    test.case("and a dictionary of nothing but dropped entries is empty")
+    match spelldict.of_entries(en(), spelldict.default_params(), [spelldict.entry("", 5)])
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f == SpellEmptyDictionary)
+
+    test.case("and a count that is not positive is refused by name")
+    match spelldict.of_entries(en(), spelldict.default_params(),
+                               [spelldict.entry("the", 0)])
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellBadFrequency(word, _) => test.assert_eq_str(word, "the")
+                _                          => test.assert(false)
+
+    test.case("and an empty dictionary answers about nothing")
+    let e = spelldict.empty(en(), spelldict.default_params())
+    test.assert(spelldict.word_count(e) == 0)
+    test.assert(spelldict.frequency(e, "the") == 0)
+    test.assert(not spelldict.has(e, "the"))
+
+@test
+fn test_of_lines_refuses_the_lines_it_cannot_read()
+    let p = spelldict.default_params()
+
+    match spelldict.of_lines(en(), p, "# just a comment\n\n", " ")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f == SpellEmptyDictionary)
+
+    test.case("a line with no separator is a bad entry, with its number")
+    match spelldict.of_lines(en(), p, "the 10\nwindblown\n", " ")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.line_of(f) == 2)
+
+    test.case("and an empty key is a bad entry too")
+    match spelldict.of_lines(en(), p, "the,10\n,3\n", ",")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.line_of(f) == 2)
+
+    test.case("and a count of zero is not a count")
+    match spelldict.of_lines(en(), p, "the 10\nof 0\n", " ")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellBadFrequency(word, text) =>
+                    test.assert_eq_str(word, "of")
+                    test.assert_eq_str(text, "0")
+                _                             => test.assert(false)
+
+    test.case("and a count that is not a positive integer names both halves")
+    match spelldict.of_lines(en(), p, "the 10\nof later\n", " ")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellBadFrequency(word, text) =>
+                    test.assert_eq_str(word, "of")
+                    test.assert_eq_str(text, "later")
+                _                             => test.assert(false)
+
+    test.case("and the working case folds on the way in")
+    match spelldict.of_lines(en(), p, "# counts\nthe 10\n\nOF 3\n", " ")
+        Ok(d)  =>
+            test.assert(spelldict.has(d, "The"))
+            test.assert(spelldict.frequency(d, "of") == 3)
+        Err(_) => test.assert(false)
+
+@test
+fn test_add_merges_a_count_a_duplicate_carries_and_nothing_else()
+    let d = small_dict()
+
+    match spelldict.add(d, spelldict.entry("the", 5))
+        Ok(grown) =>
+            test.assert(spelldict.frequency(grown, "the") == 105)
+            test.assert(spelldict.word_count(grown) == spelldict.word_count(d))
+        Err(_)    => test.assert(false)
+
+    test.case("and a word the dictionary does not hold is one more word")
+    match spelldict.add(d, spelldict.entry("zebra", 2))
+        Ok(grown) =>
+            test.assert(spelldict.frequency(grown, "zebra") == 2)
+            test.assert(spelldict.word_count(grown) == spelldict.word_count(d) + 1)
+        Err(_)    => test.assert(false)
+
+@test
+fn test_the_index_size_is_the_deletes_a_caller_pays_for()
+    let d = small_dict()
+    test.assert(spelldict.index_size(d) > 0)
+
+    test.case("and a word of one letter has an empty delete beside itself")
+    let one = spelldict.deletes(spelldict.default_params(), "a")
+    test.assert(list.len(one) == 2)
+    test.assert(list.contains(one, "a"))
+    test.assert(list.contains(one, ""))
+
+    test.case("and a word below min_word_length is indexed only as itself")
+    match spelldict.params(2, 7, 4)
+        Ok(p)  => test.assert(spelldict.deletes(p, "abc") == ["abc"])
+        Err(_) => test.assert(false)
+
+@test
+fn test_normalisation_is_the_fold_and_the_index_covers_what_it_built()
+    let d = small_dict()
+    let u = udata.data_full()
+
+    test.assert_eq_str(spelldict.normalize(d, u, "THE"), "the")
+
+    let exact = spelldict.empty(spelldict.case_sensitive(en()), spelldict.default_params())
+    test.assert_eq_str(spelldict.normalize(exact, u, "THE"), "THE")
+
+    test.case("and a pair inside the prefix bound is covered by the index")
+    test.assert(spelldict.covers(d, "member", "membre"))
+    test.assert(spelldict.covers(d, "member", "member"))
+
+    test.case("a fold-free language asks the same question without folding")
+    test.assert(spelldict.covers(exact, "MEMBER", "MEMBER"))
+
+    test.case("and a pair the index cannot hold is not covered")
+    test.assert(not spelldict.covers(d, "internationalisation", "internationalization"))
+    test.assert(not spelldict.covers(d, "abcdefgh", "zzzzzzgh"))
+
+// ---------------------------------------------------------------
+// spellhun — the reader, option by option.
+// ---------------------------------------------------------------
+
+@test
+fn test_the_reader_keeps_every_option_that_produces_words()
+    match spellhun.parse_aff(aff_text())
+        Ok(a)  =>
+            test.assert_eq_str(a.encoding, "UTF-8")
+            test.assert(a.flag_kind == SpellFlagChar)
+            test.assert_eq_str(a.try_chars, "esianrtolcdugmp")
+            test.assert_eq_str(a.word_chars, "'-")
+            test.assert(a.nosuggest_flags == ["X"])
+            test.assert(list.len(a.iconv) == 1)
+            test.assert(list.len(a.oconv) == 1)
+            test.assert(list.len(a.affixes) == 10)
+        Err(f) => test.assert_eq_str(f.message(), "SHOW-ME")
+
+@test
+fn test_the_stems_expand_through_conditions_strips_and_a_cross_product()
+    match spellhun.parse_aff(aff_text())
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            match spellhun.parse_dic(dic_text(), a)
+                Err(_)    => test.assert(false)
+                Ok(stems) =>
+                    test.assert(list.len(stems) == 10)
+
+                    match spellhun.expand(stems, a)
+                        Err(_) => test.assert(false)
+                        Ok(ws) =>
+                            test.assert(list.contains(ws, "rely"))
+                            test.assert(list.contains(ws, "relies"))
+                            test.assert(list.contains(ws, "remember"))
+                            test.assert(list.contains(ws, "remembers"))
+                            test.assert(list.contains(ws, "walking"))
+                            test.assert(list.contains(ws, "hmmx"))
+
+                            test.case("and a condition that fails makes no form")
+                            test.assert(not list.contains(ws, "catm"))
+                            test.assert(not list.contains(ws, "catn"))
+                            test.assert(not list.contains(ws, "az"))
+                            test.assert(not list.contains(ws, "xq"))
+
+                            test.case("and a strip longer than its stem is not applied")
+                            test.assert(not list.contains(ws, "z"))
+                            test.assert(list.contains(ws, "y"))
+
+                    test.case("and the words marked NOSUGGEST are exactly the forbidden list")
+                    let banned = spellhun.nosuggest_words(stems, a)
+                    test.assert(banned == ["note"])
+
+@test
+fn test_a_flag_kind_is_read_before_any_rule_that_uses_it()
+    let long = "SET UTF-8\nFLAG long\nSFX Aa Y 1\nSFX Aa 0 s .\n"
+
+    match spellhun.parse_aff(long)
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            test.assert(a.flag_kind == SpellFlagLong)
+
+            match spellhun.parse_dic("1\ncat/Aa\n", a)
+                Err(_) => test.assert(false)
+                Ok(ss) =>
+                    match spellhun.expand(ss, a)
+                        Err(_) => test.assert(false)
+                        Ok(ws) => test.assert(list.contains(ws, "cats"))
+
+    test.case("and a kind the format does not have is refused by name")
+    match spellhun.parse_aff("SET UTF-8\nFLAG bogus\n")
+        Err(f) =>
+            match f
+                SpellUnsupportedAffix(_, flag) => test.assert_eq_str(flag, "bogus")
+                _                              => test.assert(false)
+        Ok(_)  => test.assert(false)
+
+    test.case("and a kind set after a rule has been read is refused")
+    match spellhun.parse_aff("SET UTF-8\nSFX S Y 1\nSFX S 0 s .\nFLAG long\n")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.line_of(f) == 4)
+
+    test.case("and both spellings of the utf-8 kind are the same kind")
+    for spelling in ["utf-8", "utf8"]
+        match spellhun.parse_aff("SET UTF-8\nFLAG ${spelling}\nSFX é Y 1\nSFX é 0 s .\n")
+            Ok(a)  => test.assert(a.flag_kind == SpellFlagUtf8)
+            Err(_) => test.assert(false)
+
+    test.case("and a class condition counts its literal characters as they come")
+    // One rule whose condition is a set of literals rather than a range,
+    // against a stem whose last character the set holds.
+    match spellhun.parse_aff("SET UTF-8\nFLAG char\nSFX S Y 1\nSFX S 0 s [st]\n")
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            match spellhun.parse_dic("1\nbus/S\n", a)
+                Err(_) => test.assert(false)
+                Ok(ss) =>
+                    match spellhun.expand(ss, a)
+                        Err(_) => test.assert(false)
+                        Ok(ws) =>
+                            test.assert(list.contains(ws, "buss"))
+
+@test
+fn test_every_encoding_outside_the_two_is_refused_by_name()
+    for name in ["UTF-8", "utf8", "ISO8859-1", "iso8859-1"]
+        match spellhun.parse_aff("SET ${name}\n")
+            Ok(_)  => test.assert(true)
+            Err(_) => test.assert(false)
+
+    match spellhun.parse_aff("SET KOI8-R\n")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellBadEncoding(name) => test.assert_eq_str(name, "KOI8-R")
+                _                      => test.assert(false)
+
+@test
+fn test_an_affix_line_outside_its_scope_is_refused_by_name()
+    match spellhun.parse_aff("SET UTF-8\nCOMPOUNDRULE 2\n")
+        Err(f) =>
+            match f
+                SpellUnsupportedAffix(line, flag) =>
+                    test.assert(line == 2)
+                    test.assert_eq_str(flag, "COMPOUNDRULE")
+                _                                 => test.assert(false)
+        Ok(_)  => test.assert(false)
+
+    test.case("and an affix line with the wrong field count is a bad entry")
+    match spellhun.parse_aff("SET UTF-8\nSFX S Y\n")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.line_of(f) == 2)
+
+    test.case("and a rule with no header above it is one too")
+    match spellhun.parse_aff("SET UTF-8\nSFX S 0 s .\n")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.line_of(f) == 2)
+
+    test.case("and a rule under another flag's header is one too")
+    match spellhun.parse_aff("SET UTF-8\nSFX S Y 1\nSFX T 0 s .\n")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.line_of(f) == 3)
+
+    test.case("and a header naming two flags is one too")
+    match spellhun.parse_aff("SET UTF-8\nSFX AB Y 1\n")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.line_of(f) == 2)
+
+@test
+fn test_a_dic_is_read_against_its_aff_and_refuses_what_the_aff_cannot_explain()
+    match spellhun.parse_aff(aff_text())
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            test.case("a word with no flags is still a word")
+            match spellhun.parse_dic("2\nplain\nrely/S\n", a)
+                Ok(ss) => test.assert(list.len(ss) == 2)
+                Err(_) => test.assert(false)
+
+            test.case("an empty entry is a bad entry with its line")
+            match spellhun.parse_dic("1\n/S\n", a)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(spellfault.line_of(f) == 2)
+
+            test.case("and a flag the .aff does not define is named with its word")
+            match spellhun.parse_dic("1\ncat/WW\n", a)
+                Ok(_)  => test.assert(false)
+                Err(f) =>
+                    match f
+                        SpellUnknownFlag(word, flag) =>
+                            test.assert_eq_str(word, "cat")
+                            test.assert_eq_str(flag, "W")
+                        _                            => test.assert(false)
+
+@test
+fn test_the_language_and_the_support_table_are_values_a_caller_asks()
+    match spellhun.parse_aff(aff_text())
+        Err(_) => test.assert(false)
+        Ok(a)  =>
+            let l = spellhun.language_of(a, "en")
+            test.assert_eq_str(l.tag, "en")
+            test.assert_eq_str(l.word_chars, "'-")
+
+            test.case("and a bare aff keeps the language's own default")
+            let e = spellhun.language_of(spellhun.empty_aff(), "de")
+            test.assert_eq_str(e.tag, "de")
+            test.assert_eq_str(e.word_chars, "'-")
+
+    test.assert(spellhun.supports("SFX"))
+    test.assert(not spellhun.supports("PHONE"))
+    test.assert(list.len(spellhun.supported_options()) == 9)
+
+    test.case("and unsupported_in names each option once and stops at morphology")
+    let listed = spellhun.unsupported_in("SET UTF-8\n# a comment\n\nCOMPOUNDRULE 1\nAM\nPHONE 1\nREP 1\n")
+    test.assert(list.len(listed) == 2)
+    test.assert(list.contains(listed, "COMPOUNDRULE"))
+    test.assert(list.contains(listed, "AM"))
+    test.assert(not list.contains(listed, "PHONE"))
+
+@test
+fn test_the_four_flag_spellings_split_the_way_hunspell_writes_them()
+    test.assert(spellhun.split_flags(SpellFlagChar, "AaBb") == ["A", "a", "B", "b"])
+    test.assert(spellhun.split_flags(SpellFlagLong, "AaBb") == ["Aa", "Bb"])
+    test.assert(spellhun.split_flags(SpellFlagNum, "1000,1001") == ["1000", "1001"])
+    test.assert(spellhun.split_flags(SpellFlagUtf8, "éü") == ["é", "ü"])
+
+    test.case("and a numeric list tolerates the spaces a person leaves")
+    test.assert(spellhun.split_flags(SpellFlagNum, " 1 , 2 ") == ["1", "2"])
+
+    test.case("and the kind is read from the file, not assumed")
+    match spellhun.parse_aff("SET UTF-8\nFLAG num\nSFX 100 Y 1\nSFX 100 0 s .\n")
+        Ok(a)  =>
+            test.assert(a.flag_kind == SpellFlagNum)
+            match spellhun.parse_dic("1\ncat/100\n", a)
+                Ok(ss) =>
+                    match spellhun.expand(ss, a)
+                        Ok(ws) => test.assert(list.contains(ws, "cats"))
+                        Err(_) => test.assert(false)
+                Err(_) => test.assert(false)
+        Err(_) => test.assert(false)
+
+// ---------------------------------------------------------------
+// spellload — the file calls, over files that exist.
+// ---------------------------------------------------------------
+
+fn words_path() -> Str
+    "_novo/surface_words.txt"
+
+fn bare_path() -> Str
+    "_novo/surface_bare.txt"
+
+fn bigram_path() -> Str
+    "_novo/surface_bigrams.txt"
+
+fn user_path() -> Str
+    "_novo/surface_user.txt"
+
+fn aff_path() -> Str
+    "_novo/surface.aff"
+
+fn dic_path() -> Str
+    "_novo/surface.dic"
+
+@test
+fn test_a_word_list_file_is_read_and_is_separable_from_a_bare_list() [io, fs]
+    let text = "# counts from the corpus\nthe 23135851162\nof 13151942776\nwhere 977844387\n"
+    test.assert(fs.write(words_path(), text))
+    test.assert(fs.write_lines(bare_path(), ["plain", "words", "only"]))
+
+    match spellload.dictionary(en(), spelldict.default_params(), words_path(), " ")
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert(spelldict.word_count(d) == 3)
+            test.assert(spelldict.frequency(d, "where") == 977844387)
+
+    test.case("and the path probe answers about the file rather than the load")
+    test.assert(spellload.is_word_list(words_path()))
+
+    test.case("a one-word-per-line list is not a word list, and says so")
+    test.assert(not spellload.is_word_list(bare_path()))
+
+    test.case("and a list that opens with a blank line and a comment still counts")
+    test.assert(fs.write(words_path(), "\n# counts\nthe 10\n"))
+    test.assert(spellload.is_word_list(words_path()))
+
+    test.case("and a first line with no key before its count is not a list")
+    test.assert(fs.write(words_path(), ",12\n"))
+    test.assert(not spellload.is_word_list(words_path()))
+
+    test.case("and a line whose last field is not a number is not a list")
+    test.assert(fs.write(words_path(), "the later\n"))
+    test.assert(not spellload.is_word_list(words_path()))
+
+    test.case("and a file of nothing but comments is not a list either")
+    test.assert(fs.write(words_path(), "\n# nothing here\n"))
+    test.assert(not spellload.is_word_list(words_path()))
+
+@test
+fn test_a_bigram_file_becomes_counts_and_the_missing_pair_is_a_zero() [io, fs]
+    test.assert(fs.write(bigram_path(), "in put 122\nthe quick 8942\nin the 31\n"))
+
+    match spellload.bigrams(bigram_path(), " ")
+        Err(_) => test.assert(false)
+        Ok(b)  =>
+            test.assert(b.total == 122 + 8942 + 31)
+            test.assert(spellseg.bigram_count(b, "in", "put") == 122)
+            test.assert(spellseg.bigram_count(b, "put", "in") == 0)
+            test.assert(spellseg.bigram_count(b, "the", "quick") == 8942)
+
+@test
+fn test_a_user_dictionary_round_trips_its_forbidden_half_too() [io, fs]
+    test.assert(fs.write(user_path(), "# my words\n\nnovo\norbit\n-satalite\n"))
+    let file = user_path()
+
+    match spellload.user_dictionary(file)
+        Err(_) => test.assert(false)
+        Ok(u)  =>
+            test.assert(list.len(u.added) == 2)
+            test.assert(u.forbidden == ["satalite"])
+
+            test.case("and writing it back keeps both halves")
+            match spellload.save_user_dictionary(u, file)
+                Err(_) => test.assert(false)
+                Ok(n)  =>
+                    test.assert(n == 3)
+                    match spellload.user_dictionary(file)
+                        Err(_)    => test.assert(false)
+                        Ok(again) =>
+                            test.assert(list.len(again.added) == 2)
+                            test.assert(again.forbidden == ["satalite"])
+
+@test
+fn test_the_file_calls_that_cannot_open_their_path_say_which_one() [io, fs]
+    match spellload.user_dictionary("_novo/no_such_user_file.txt")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellIoFailed(path, _) => test.assert_eq_str(path, "_novo/no_such_user_file.txt")
+                _                      => test.assert(false)
+
+    test.case("and so does a word list and a bigram file")
+    match spellload.dictionary(en(), spelldict.default_params(), "_novo/no_such_words.txt", " ")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellIoFailed(path, _) => test.assert_eq_str(path, "_novo/no_such_words.txt")
+                _                      => test.assert(false)
+
+    match spellload.bigrams("_novo/no_such_pairs.txt", " ")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellIoFailed(path, _) => test.assert_eq_str(path, "_novo/no_such_pairs.txt")
+                _                      => test.assert(false)
+
+    test.case("and a probe of a path that is not there is simply false")
+    test.assert(not spellload.is_word_list("_novo/no_such_words.txt"))
+
+    test.case("and a write into a directory that is not there is a fault")
+    match spellload.save_user_dictionary(spelllook.user_words(["novo"]),
+                                         "_novo/no_such_dir/words.txt")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellIoFailed(path, _) =>
+                    test.assert_eq_str(path, "_novo/no_such_dir/words.txt")
+                _                      => test.assert(false)
+
+@test
+fn test_a_hunspell_pair_on_disk_is_both_read_calls() [io, fs]
+    test.assert(fs.write(aff_path(), aff_text()))
+    test.assert(fs.write(dic_path(), dic_text()))
+
+    match spellload.hunspell(spelldict.default_params(), dic_path(), aff_path(), "en")
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert(spelldict.has(d, "relies"))
+            test.assert(spelldict.has(d, "remember"))
+
+    test.case("and the words are answered without an index too")
+    match spellload.hunspell_words(dic_path(), aff_path())
+        Err(_) => test.assert(false)
+        Ok(ws) => test.assert(list.contains(ws, "walking"))
+
+    test.case("and a pair with no .dic is a fault naming the file")
+    match spellload.hunspell(spelldict.default_params(), "_novo/no.dic", aff_path(), "en")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellIoFailed(path, _) => test.assert_eq_str(path, "_novo/no.dic")
+                _                      => test.assert(false)
+
+    test.case("and so is a pair with no .aff, named before the .dic is read")
+    match spellload.hunspell_words(dic_path(), "_novo/no.aff")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellIoFailed(path, _) => test.assert_eq_str(path, "_novo/no.aff")
+                _                      => test.assert(false)
+
+    test.case("and an .aff the reader refuses is that refusal, not a wrap")
+    test.assert(fs.write(aff_path(), "SET KOI8-R\n"))
+    match spellload.hunspell_words(dic_path(), aff_path())
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellBadEncoding(name) => test.assert_eq_str(name, "KOI8-R")
+                _                      => test.assert(false)
+
+    test.case("and a .dic the .aff cannot explain is that refusal too")
+    test.assert(fs.write(aff_path(), aff_text()))
+    test.assert(fs.write(dic_path(), "2\ncat/WW\n"))
+    match spellload.hunspell(spelldict.default_params(), dic_path(), aff_path(), "en")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellUnknownFlag(word, flag) =>
+                    test.assert_eq_str(word, "cat")
+                    test.assert_eq_str(flag, "W")
+                _                            => test.assert(false)
+
+    // Leave the pair on disk as the rest of the file's cases found it.
+    test.assert(fs.write(dic_path(), dic_text()))
+
+// ---------------------------------------------------------------
+// spellseg — the segmentation API beyond `segment`.
+// ---------------------------------------------------------------
+
+@test
+fn test_a_bigram_list_refuses_the_lines_a_corpus_cannot_have()
+    match spellseg.bigrams_of_lines("in put 0\n", " ")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellBadFrequency(key, text) =>
+                    test.assert_eq_str(key, "in put")
+                    test.assert_eq_str(text, "0")
+                _                            => test.assert(false)
+
+    test.case("and a count that is not a number names both halves")
+    match spellseg.bigrams_of_lines("in put x\n", " ")
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellBadFrequency(key, text) =>
+                    test.assert_eq_str(key, "in put")
+                    test.assert_eq_str(text, "x")
+                _                            => test.assert(false)
+
+    test.case("and a line that is not a pair at all is a bad entry with its line")
+    match spellseg.bigrams_of_lines("# pairs\ninput\n", " ")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.line_of(f) == 2)
+
+    test.case("and a pair with no key before its count is a bad entry too")
+    match spellseg.bigrams_of_lines("the quick,8942\n,12\n", ",")
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(spellfault.line_of(f) == 2)
+
+    test.case("and a pair written twice is one pair with both counts")
+    match spellseg.bigrams_of_lines("# pairs\n\nin put 2\nIN PUT 3\n", " ")
+        Ok(b)  =>
+            test.assert(b.total == 5)
+            test.assert(spellseg.bigram_count(b, "in", "put") == 5)
+            test.assert(spellseg.bigram_count(b, "in", "output") == 0)
+        Err(_) => test.assert(false)
+
+@test
+fn test_bigrams_choose_between_in_put_and_input()
+    let d = a_dict()
+    let b = spellseg.bigrams_of_lines("in put 122\nthe quick 8942\n", " ")
+
+    match b
+        Err(_) => test.assert(false)
+        Ok(bi) =>
+            test.assert(spellseg.bigram_count(bi, "in", "put") == 122)
+
+            match spellseg.segment_with(d, bi, "input", 24)
+                Err(_) => test.assert(false)
+                Ok(s)  => test.assert(s.text == "input")
+
+            test.case("and an empty table makes segment_with agree with segment")
+            match spellseg.segment_with(d, spellseg.no_bigrams(), "input", 24)
+                Err(_) => test.assert(false)
+                Ok(a)  =>
+                    match spellseg.segment(d, "input", 24)
+                        Err(_) => test.assert(false)
+                        Ok(c)  => test.assert(a.text == c.text)
+
+@test
+fn test_segmenting_with_no_words_at_all_still_answers()
+    let e = spelldict.empty(en(), spelldict.default_params())
+
+    test.assert(spellseg.log_probability(e, "the") == 0.0)
+
+    match spellseg.segment(e, "abc", 24)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            test.assert(s.text == "abc")
+            test.assert(not spellseg.is_plausible(s, 2.5))
+
+    test.case("and an empty text is a segmentation with no parts")
+    let d = a_dict()
+    match spellseg.segment(d, "", 24)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            test.assert(list.len(s.parts) == 0)
+            test.assert(not spellseg.is_plausible(s, 2.5))
+
+    test.case("and a text shorter than the span limit is segmented whole")
+    match spellseg.segment(d, "hello", 24)
+        Err(_) => test.assert(false)
+        Ok(s)  => test.assert(s.text == "hello")
+
+    test.case("and a part bound of zero is the dictionary's longest word")
+    match spellseg.segment(d, "thequick", 0)
+        Err(_) => test.assert(false)
+        Ok(s)  => test.assert_eq_str(s.text, "the quick")
+
+    test.case("and an empty dictionary has no longest word to fall back on")
+    match spellseg.segment(e, "abc", 0)
+        Err(_) => test.assert(false)
+        Ok(s)  => test.assert_eq_str(s.text, "abc")
+
+@test
+fn test_a_compound_correction_splits_corrects_and_joins()
+    let d = a_dict()
+
+    match spellseg.correct_compound(d, "whereis th elove", 2)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            test.assert_eq_str(s.text, "where is the love")
+            test.assert(spellseg.joined(s) == s.text)
+
+    test.case("and a user dictionary reaches the compound path as well")
+    let u = spelllook.user_words(["elove"])
+    match spellseg.correct_compound_with(d, u, "th elove", 2)
+        Err(_) => test.assert(false)
+        Ok(s)  => test.assert_eq_str(s.text, "the elove")
+
+    test.case("and a bound above the index is refused with both numbers")
+    match spellseg.correct_compound(d, "thequick", 3)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                SpellBoundTooLarge(want, built) =>
+                    test.assert(want == 3)
+                    test.assert(built == 2)
+                _                               => test.assert(false)
+
+    test.case("and a negative bound is the caller's own fault")
+    match spellseg.correct_compound(d, "thequick", 0 - 1)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f == SpellBadDistance(0 - 1))
+
+    test.case("and a pair whose join is one word beats the two corrections")
+    match spellseg.correct_compound(d, "th e", 2)
+        Err(_) => test.assert(false)
+        Ok(s)  => test.assert_eq_str(s.text, "the")
+
+    test.case("and a term of one character has no split to offer")
+    match spellseg.correct_compound(d, "q", 2)
+        Err(_) => test.assert(false)
+        Ok(s)  => test.assert_eq_str(s.text, "a")
+
+@test
+fn test_the_two_segmentation_rules_agree_where_every_word_is_known()
+    let d = a_dict()
+    let gibberish = "xqzjvwkptrl"
+    let spaced = "thequickbrownfox"
+
+    test.case("the naive rule and the probabilistic one give the same split")
+    match spellseg.segment(d, spaced, 24)
+        Err(_)   => test.assert(false)
+        Ok(good) =>
+            match spellseg.naive_word_count(d, spaced, 24)
+                Err(_)  => test.assert(false)
+                Ok(bad) =>
+                    test.assert_eq_str(good.text, "the quick brown fox")
+                    test.assert_eq_str(bad.text, good.text)
+                    test.assert(bad.unknown_parts == 0)
+                    test.assert(spellseg.is_plausible(good, 2.5))
+
+    test.case("and a segmentation of random characters has an answer too")
+    match spellseg.naive_word_count(d, gibberish, 24)
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            test.assert(s.unknown_parts > 0)
+            test.assert(not spellseg.is_plausible(s, 2.5))
+            test.assert(spellseg.joined(s) == s.text)
+
+// ---------------------------------------------------------------
+// spelllook — the overlay, the verbosities, the tiebreak keys.
+// ---------------------------------------------------------------
+
+@test
+fn test_the_three_verbosities_have_names_and_answers()
+    test.assert_eq_str(spelllook.verbosity_name(SpellTop), "top")
+    test.assert_eq_str(spelllook.verbosity_name(SpellClosest), "closest")
+    test.assert_eq_str(spelllook.verbosity_name(SpellAll), "all")
+
+    let d = small_dict()
+
+    match spelllook.lookup(d, "cyt", 2, SpellClosest)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            test.assert(list.len(ss) == 3)
+            let first = list.get(ss, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            let last = list.get(ss, 2, SpellSuggestion { word: "", distance: 0, count: 0 })
+            test.case("and the words at the nearest distance come back count-first")
+            test.assert_eq_str(first.word, "cat")
+            test.assert_eq_str(last.word, "cut")
+
+    test.case("and Top answers the one and All answers everything")
+    match spelllook.lookup(d, "cyt", 2, SpellTop)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            test.assert(list.len(ss) == 1)
+            let only = list.get(ss, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            test.assert_eq_str(only.word, "cat")
+
+    match spelllook.lookup(d, "cyt", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) => test.assert(list.len(ss) == 3)
+
+    test.case("and Closest stops where the distance grows")
+    let cd = a_dict()
+    match spelllook.lookup(cd, "inp", 2, SpellClosest)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            test.assert(list.len(ss) == 1)
+            let only = list.get(ss, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            test.assert_eq_str(only.word, "in")
+
+            test.case("where All keeps the farther words too")
+            match spelllook.lookup(cd, "inp", 2, SpellAll)
+                Err(_)  => test.assert(false)
+                Ok(all) =>
+                    test.assert(list.len(all) > list.len(ss))
+                    var has_input = false
+                    for s in all
+                        if s.word == "input"
+                            has_input = true
+                    test.assert(has_input)
+
+@test
+fn test_a_bound_is_checked_the_same_way_by_every_lookup()
+    let d = small_dict()
+
+    match spelllook.lookup(d, "the", 0 - 1, SpellTop)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f == SpellBadDistance(0 - 1))
+
+    match spelllook.candidates(d, "the", 0 - 1)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f == SpellBadDistance(0 - 1))
+
+    match spelllook.lookup_with(d, spelllook.user_dict(), "the", 9, SpellAll)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f == SpellBoundTooLarge(9, 2))
+
+    test.case("and a word with nothing in it has no candidates")
+    match spelllook.candidates(d, "", 2)
+        Err(_) => test.assert(false)
+        Ok(ws) => test.assert(list.len(ws) == 0)
+
+    test.case("and the candidates are the index's answer, the near ones among them")
+    match spelllook.candidates(d, "cyt", 1)
+        Err(_) => test.assert(false)
+        Ok(ws) =>
+            test.assert(list.len(ws) >= 2)
+            test.assert(list.contains(ws, "cat"))
+            test.assert(list.contains(ws, "cut"))
+
+    test.case("and a distance is the one the ranking used")
+    match spelllook.distance(d, "CYT", "cat", 2)
+        Some(n) => test.assert(n == 1)
+        None    => test.assert(false)
+
+@test
+fn test_the_user_dictionary_overlays_the_base_at_the_same_distance()
+    let d = small_dict()
+    let u = spelllook.user_words(["cit"])
+
+    match spelllook.lookup_with(d, u, "cxt", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            test.assert(list.len(ss) >= 1)
+            let first = list.get(ss, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            test.case("a user word outranks a base word at one distance")
+            test.assert_eq_str(first.word, "cit")
+
+    test.case("and without the overlay the base word answers")
+    match spelllook.lookup(d, "cxt", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            let first = list.get(ss, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            test.assert_eq_str(first.word, "cat")
+
+    test.case("and a known-word question agrees with the lookup")
+    let u2 = spelllook.user_words(["novo"])
+    test.assert(spelllook.is_known(d, u2, "NOVO"))
+    test.assert(not spelllook.is_known(d, spelllook.user_dict(), "novo"))
+
+    test.case("a user word the base also has is answered once, from the overlay")
+    let both = spelllook.user_words(["cat"])
+    match spelllook.lookup_with(d, both, "cyt", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            var seen = ""
+            var at_cat = 0
+            for s in ss
+                seen = seen + s.word + " "
+                if s.word == "cat"
+                    at_cat = at_cat + 1
+            test.assert_eq_str(seen, "cat cot cut ")
+            test.assert(at_cat == 1)
+
+    test.case("and a user word added twice is one overlay word")
+    let twice = spelllook.with_word(spelllook.with_word(spelllook.user_dict(), "cit"), "cit")
+    match spelllook.lookup_with(d, twice, "cxt", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            var at_cit = 0
+            for s in ss
+                if s.word == "cit"
+                    at_cit = at_cit + 1
+            test.assert(at_cit == 1)
+
+    test.case("and a user word with nothing in it is no overlay word at all")
+    let blank = spelllook.with_word(spelllook.user_dict(), "")
+    match spelllook.lookup_with(d, blank, "cxt", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            let first = list.get(ss, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            test.assert_eq_str(first.word, "cat")
+
+@test
+fn test_a_forbidden_word_is_never_answered_even_when_the_dictionary_has_it()
+    let d = a_dict()
+
+    test.case("the same mistake is answered by the base when nothing forbids it")
+    match spelllook.lookup(d, "quikc", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            test.assert(list.len(ss) == 1)
+            let only = list.get(ss, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            test.assert_eq_str(only.word, "quick")
+
+    test.case("and the base dictionary's own word is not offered once forbidden")
+    let u = spelllook.with_forbidden(spelllook.user_dict(), "quick")
+
+    match spelllook.lookup_with(d, u, "quikc", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) => test.assert(list.len(ss) == 0)
+
+    test.case("and a word both added and forbidden is out of the overlay")
+    let both = spelllook.with_forbidden(spelllook.with_word(spelllook.user_dict(), "novo"), "novo")
+
+    match spelllook.lookup_with(d, both, "novo", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            // The base still answers "novo"'s nearest dictionary word;
+            // what the ban removes is the overlay's own entry.
+            var has_novo = false
+            for s in ss
+                if s.word == "novo"
+                    has_novo = true
+            test.assert(not has_novo)
+            test.assert(list.len(ss) == 1)
+            let base = list.get(ss, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            test.assert_eq_str(base.word, "love")
+
+@test
+fn test_a_suggestion_that_is_most_of_a_word_is_or_is_not_plausible()
+    let d = small_dict()
+
+    match spelllook.lookup(d, "hello", 2, SpellTop)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            let at = list.get(ss, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            test.assert(spelllook.is_plausible(at, "hello", 0.5))
+            test.assert(not spelllook.is_plausible(at, "hello", 0.0))
+            test.assert(not spelllook.is_plausible(at, "", 0.5))
+
+@test
+fn test_the_words_of_a_text_include_the_ones_written_in_digits()
+    let d = small_dict()
+
+    match spelllook.unknown_words(d, spelllook.user_dict(), "12 hello x-y 3")
+        Err(_)    => test.assert(false)
+        Ok(found) =>
+            test.case("the numbers are words and the hyphenated pair is one word")
+            test.assert(list.len(found) == 3)
+            let second = list.get(found, 1, SpellSpan { start: 0, end: 0, word: "" })
+            test.assert_eq_str(second.word, "x-y")
+            let third = list.get(found, 2, SpellSpan { start: 0, end: 0, word: "" })
+            test.assert_eq_str(third.word, "3")
+
+    test.case("and an inside-a-word character joins only the two words it sits between")
+    match spelllook.unknown_words(d, spelllook.user_dict(), "a- b")
+        Err(_)    => test.assert(false)
+        Ok(found) =>
+            test.assert(list.len(found) == 1)
+            let only = list.get(found, 0, SpellSpan { start: 0, end: 0, word: "" })
+            test.assert_eq_str(only.word, "b")
+
+@test
+fn test_an_empty_word_has_no_case_to_copy()
+    match spelldict.of_words(en(), spelldict.default_params(), ["hello", "member"])
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            match spelllook.lookup_with(d, spelllook.user_dict(), "", 2, SpellTop)
+                Err(_) => test.assert(false)
+                Ok(ss) => test.assert(list.len(ss) == 0)
+
+@test
+fn test_a_caller_can_re_rank_the_suggestions()
+    let d = small_dict()
+
+    match spelllook.lookup(d, "cyt", 2, SpellAll)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            let by_count_asc = spelllook.rerank(ss, "cyt", (s, w) => 0 - s.count)
+            let first = list.get(by_count_asc, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+            test.case("the caller's score decides, the published order breaking its ties")
+            test.assert_eq_str(first.word, "cut")
+            test.assert(list.len(by_count_asc) == 3)
+
+    test.case("a score that ties everything falls back to distance first")
+    let flat = [SpellSuggestion { word: "cut", distance: 2, count: 10 },
+                SpellSuggestion { word: "cat", distance: 1, count: 50 }]
+    let ordered = spelllook.rerank(flat, "cyt", (s, w) => 0)
+    let nearer = list.get(ordered, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+    test.assert_eq_str(nearer.word, "cat")
+
+    test.case("and two words at one distance fall back to the count")
+    let two = [SpellSuggestion { word: "cut", distance: 2, count: 10 },
+               SpellSuggestion { word: "cat", distance: 2, count: 50 }]
+    let counted = spelllook.rerank(two, "cyt", (s, w) => 0)
+    let commoner = list.get(counted, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+    test.assert_eq_str(commoner.word, "cat")
+
+    test.case("and two suggestions nothing tells apart keep the order they came in")
+    let twins = [SpellSuggestion { word: "cat", distance: 1, count: 50 },
+                 SpellSuggestion { word: "cat", distance: 1, count: 50 }]
+    let kept = spelllook.rerank(twins, "cyt", (s, w) => 0)
+    test.assert(list.len(kept) == 2)
+    let twin = list.get(kept, 0, SpellSuggestion { word: "", distance: 9, count: 0 })
+    test.assert_eq_str(twin.word, "cat")

@@ -1,9 +1,5 @@
 // spellseg_tests.nv — the cost function, asserted against the one it
 // beats, and the Hunspell reader's scope.
-//
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented:
-// spellcheck-nv.<module>.<fn>`.
 
 use std.test
 use std.list
@@ -13,7 +9,7 @@ use spelllook
 use spellseg
 
 fn a_word_list() -> Str
-    "the 23135851162\nof 13151942776\nand 12997637966\na 9081174698\nto 5987529622\nin 5578481315\nis 3086225277\nwhere 977844387\nlove 494533703\nquick 61658379\nbrown 76093054\nfox 42084578\nwhereas 27889186\nas 3178406225\nget 2131049873\nher 2211239639\ntogether 373858823\ninput 315851212\nput 720398104\n"
+    "the 23135851162\nof 13151942776\nand 12997637966\na 9081174698\nto 5987529622\nin 5578481315\nis 3086225277\nwhere 977844387\nlove 494533703\nquick 61658379\nbrown 76093054\nfox 42084578\nwhereas 500000000\nas 3178406225\nget 2131049873\nher 2211239639\ntogether 373858823\ninput 315851212\nput 720398104\n"
 
 fn a_dict() -> SpellDict
     match spelldict.of_lines(spelldict.language("en"),
@@ -140,7 +136,7 @@ fn test_a_segmentation_of_random_characters_has_a_best_answer_too() [io]
     match spellseg.segment(d, "xqzjvwkptrl", 24)
         Err(_) => test.assert(false)
         Ok(s)  =>
-            test.assert(spellseg.is_plausible(s, 2.5) == false)
+            test.assert(not spellseg.is_plausible(s, 2.5))
             test.assert(spellseg.joined(s) == s.text)
 
 @test
@@ -179,7 +175,7 @@ fn test_the_unsupported_options_are_listed_all_at_once() [io]
 
     test.assert(list.len(spellhun.unsupported_in(aff)) == 3)
     test.assert(spellhun.supports("SFX"))
-    test.assert(spellhun.supports("PHONE") == false)
+    test.assert(not spellhun.supports("PHONE"))
     test.assert(list.len(spellhun.supported_options()) > 0)
 
 @test

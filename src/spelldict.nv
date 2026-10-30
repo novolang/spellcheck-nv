@@ -1,8 +1,6 @@
 // spelldict.nv — the dictionary, and the deletes index that is the
 // whole of SymSpell.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // **THIS MODULE IS `core`-SHAPED INSIDE A `host` PACKAGE and every row
 // in it is `[]`.**  A dictionary is a value built from lines the
 // caller already holds; nothing here opens a file.  `spellload` is the
@@ -44,12 +42,188 @@
 // answer: deletes are generated from the first `prefix_length`
 // characters only (7 in the reference implementation), which keeps a
 // long word's contribution constant instead of binomial.  The cost is
-// stated rather than hidden: two words that differ only after the
-// prefix are not candidates for each other, so `hypothesises` and
-// `hypothesised` are found and `internationalisation` and
-// `internationalization` are not, at a prefix of 7.
+// stated rather than hidden: what follows the prefix is indexed
+// verbatim, so two words that differ only after it are not candidates
+// for each other — `member` and `membre` are found, and
+// `internationalisation` and `internationalization` are not, at a
+// prefix of 7.  `covers` is the call that asks.
 
 use std.list
+use ucase
+use udata
+use fuzzydist
+use spellfault
+
+// A delete key and the dictionary word that produced it, as the index
+// is built.  Private: `delete_keys` and `delete_words` are the published
+// shape, and this is the sorting step between them.
+struct DelKey
+    key: Str
+    word: Int
+
+// The index's three answers, so the build is one call.
+struct SpellIndex
+    keys: [Str]
+    words: [[Int]]
+    max_length: Int
+
+// The word ordering, and the tiebreak the whole package ranks by: two
+// words are ordered by their own bytes, so a suggestion list is
+// reproducible and `has` can binary-search.
+fn cmp_str(a: Str, b: Str) -> Int
+    if a < b
+        return 0 - 1
+    if a > b
+        return 1
+    0
+
+// By key, and then by word, so the sort is a total order and the index
+// does not depend on which word was inserted first.
+fn cmp_delkey(a: DelKey, b: DelKey) -> Int
+    let c = cmp_str(a.key, b.key)
+    if c != 0
+        return c
+    a.word - b.word
+
+fn del_key_at(ks: [DelKey], i: Int) -> DelKey
+    list.get(ks, i, DelKey { key: "", word: 0 })
+
+// The dictionary's own folding, applied wherever a word enters or
+// leaves the index.  `udata.data_full()` is a handle, not a table
+// load, so this costs a call and not a copy.
+fn fold_word(l: SpellLanguage, w: Str) -> Str
+    if l.fold_case
+        return ucase.fold(udata.data_full(), w)
+    w
+
+// The first `prefix_length` characters — code points, not bytes, so a
+// multi-byte character is never cut in half and a combining mark counts
+// as the character it is.
+fn word_prefix(p: SpellParams, w: Str) -> Str
+    let cs = str.chars(w)
+    if list.len(cs) <= p.prefix_length
+        return w
+    str.join(list.slice(cs, 0, p.prefix_length), "")
+
+// Everything the prefix does not cover, indexed verbatim.
+fn word_tail(p: SpellParams, w: Str) -> Str
+    let cs = str.chars(w)
+    if list.len(cs) <= p.prefix_length
+        return ""
+    str.join(list.slice(cs, p.prefix_length, list.len(cs)), "")
+
+// The string with character `i` removed.
+fn drop_char(cs: [Str], i: Int) -> Str
+    var head = list.slice(cs, 0, i)
+    let tail = list.slice(cs, i + 1, list.len(cs))
+    str.join(list.append(head, tail), "")
+
+// Every string reachable from `prefix` by deleting 0 to `d` characters.
+fn delete_levels(prefix: Str, d: Int) -> [Str]
+    var level: [Str] = [prefix]
+    var all: [Str] = [prefix]
+    var k = 0
+    while k < d
+        var next: [Str] = []
+        for s in level
+            let cs = str.chars(s)
+            for i in 0..list.len(cs)
+                list.push(next, drop_char(cs, i))
+        for s in next
+            list.push(all, s)
+        level = next
+        k = k + 1
+    all
+
+// Sorted, with duplicates dropped.  A delete set has duplicates (two
+// different deletion orders reach the same string), and an index key is
+// stored once.
+fn sorted_unique(xs: [Str]) -> [Str]
+    var sorted = list.clone(xs)
+    list.sort_by(sorted, cmp_str)
+    var uniq: [Str] = []
+    for s in sorted
+        if list.len(uniq) == 0 or list.get(uniq, list.len(uniq) - 1, "") != s
+            list.push(uniq, s)
+    uniq
+
+// Binary search over a sorted list of keys.  `delete_keys` is sorted and
+// this is the lookup that makes it a map without a map's allocation.
+fn find_sorted(xs: [Str], w: Str) -> Int
+    var lo = 0
+    var hi = list.len(xs) - 1
+    while lo <= hi
+        let mid = lo + (hi - lo) / 2
+        let at = list.get(xs, mid, "")
+        if at == w
+            return mid
+        if at < w
+            lo = mid + 1
+        else
+            hi = mid - 1
+    0 - 1
+
+// Every (key, word) pair, sorted by key and then merged into the two
+// parallel lists the dictionary publishes.
+fn build_index(p: SpellParams, words: [Str]) -> SpellIndex
+    var pairs: [DelKey] = []
+    var max_len = 0
+    for i in 0..list.len(words)
+        let w = list.get(words, i, "")
+        if str.len(w) > max_len
+            max_len = str.len(w)
+        for k in deletes(p, w)
+            list.push(pairs, DelKey { key: k, word: i })
+    list.sort_by(pairs, cmp_delkey)
+    var keys: [Str] = []
+    var buckets: [[Int]] = []
+    var i = 0
+    while i < list.len(pairs)
+        let first = del_key_at(pairs, i)
+        var bucket: [Int] = []
+        var j = i
+        while j < list.len(pairs)
+            let at = del_key_at(pairs, j)
+            if at.key != first.key
+                break
+            list.push(bucket, at.word)
+            j = j + 1
+        list.push(keys, first.key)
+        list.push(buckets, bucket)
+        i = j
+    SpellIndex { keys: keys, words: buckets, max_length: max_len }
+
+// The words and counts in one sorted, deduplicated pair of lists.
+struct WordCounts
+    words: [Str]
+    counts: [Int]
+
+fn cmp_entry(a: SpellEntry, b: SpellEntry) -> Int
+    cmp_str(a.word, b.word)
+
+fn entry_at(es: [SpellEntry], i: Int) -> SpellEntry
+    list.get(es, i, SpellEntry { word: "", count: 0 })
+
+fn merge_entries(entries: [SpellEntry]) -> WordCounts
+    var sorted = list.clone(entries)
+    list.sort_by(sorted, cmp_entry)
+    var words: [Str] = []
+    var counts: [Int] = []
+    var i = 0
+    while i < list.len(sorted)
+        let first = entry_at(sorted, i)
+        var total = first.count
+        var j = i + 1
+        while j < list.len(sorted)
+            let at = entry_at(sorted, j)
+            if at.word != first.word
+                break
+            total = total + at.count
+            j = j + 1
+        list.push(words, first.word)
+        list.push(counts, total)
+        i = j
+    WordCounts { words: words, counts: counts }
 
 // How a word is normalised before it is indexed or looked up.
 //
@@ -84,7 +258,7 @@ pub struct SpellLanguage
 //     // : en
 // ```
 pub fn language(tag: Str) -> SpellLanguage []
-    todo("spellcheck-nv.spelldict.language")
+    SpellLanguage { tag: tag, fold_case: true, word_chars: "'-" }
 
 // The same language with different word characters.
 //
@@ -96,7 +270,7 @@ pub fn language(tag: Str) -> SpellLanguage []
 //     // : '
 // ```
 pub fn with_word_chars(l: SpellLanguage, chars: Str) -> SpellLanguage []
-    todo("spellcheck-nv.spelldict.with_word_chars")
+    SpellLanguage { tag: l.tag, fold_case: l.fold_case, word_chars: chars }
 
 // The same language with case folding off.
 //
@@ -112,7 +286,7 @@ pub fn with_word_chars(l: SpellLanguage, chars: Str) -> SpellLanguage []
 //     // : false
 // ```
 pub fn case_sensitive(l: SpellLanguage) -> SpellLanguage []
-    todo("spellcheck-nv.spelldict.case_sensitive")
+    SpellLanguage { tag: l.tag, fold_case: false, word_chars: l.word_chars }
 
 // How the deletes index is built.
 pub struct SpellParams
@@ -143,7 +317,7 @@ pub struct SpellParams
 //     // : 2
 // ```
 pub fn default_params() -> SpellParams []
-    todo("spellcheck-nv.spelldict.default_params")
+    SpellParams { max_distance: 2, prefix_length: 7, min_word_length: 1 }
 
 // Parameters of the caller's own.
 //
@@ -162,7 +336,10 @@ pub fn default_params() -> SpellParams []
 // ```
 pub fn params(max_distance: Int, prefix_length: Int,
               min_word_length: Int) -> Result<SpellParams, SpellFault> []
-    todo("spellcheck-nv.spelldict.params")
+    if max_distance < 0 or max_distance > 3
+        return Err(SpellBadDistance(max_distance))
+    Ok(SpellParams { max_distance: max_distance, prefix_length: prefix_length,
+                     min_word_length: min_word_length })
 
 // One dictionary entry.
 pub struct SpellEntry
@@ -184,7 +361,7 @@ pub struct SpellEntry
 //     // : true
 // ```
 pub fn entry(word: Str, count: Int) -> SpellEntry []
-    todo("spellcheck-nv.spelldict.entry")
+    SpellEntry { word: word, count: count }
 
 // A dictionary: the words, their counts, and the deletes index over
 // them.
@@ -217,7 +394,8 @@ pub struct SpellDict
 //     // : 0
 // ```
 pub fn empty(l: SpellLanguage, p: SpellParams) -> SpellDict []
-    todo("spellcheck-nv.spelldict.empty")
+    SpellDict { language: l, params: p, words: [], counts: [],
+                delete_keys: [], delete_words: [], max_length: 0 }
 
 // A dictionary from entries.
 //
@@ -237,7 +415,25 @@ pub fn empty(l: SpellLanguage, p: SpellParams) -> SpellDict []
 // ```
 pub fn of_entries(l: SpellLanguage, p: SpellParams,
                   entries: [SpellEntry]) -> Result<SpellDict, SpellFault> []
-    todo("spellcheck-nv.spelldict.of_entries")
+    if list.len(entries) == 0
+        return Err(SpellEmptyDictionary)
+    var normalized: [SpellEntry] = []
+    for e in entries
+        let word = str.trim(e.word)
+        if word == ""
+            continue
+        let folded = fold_word(l, word)
+        if e.count <= 0
+            return Err(SpellBadFrequency(folded, str.from_int(e.count)))
+        list.push(normalized, SpellEntry { word: folded, count: e.count })
+    if list.len(normalized) == 0
+        return Err(SpellEmptyDictionary)
+    let merged = merge_entries(normalized)
+    let index = build_index(p, merged.words)
+    Ok(SpellDict { language: l, params: p,
+                   words: merged.words, counts: merged.counts,
+                   delete_keys: index.keys, delete_words: index.words,
+                   max_length: index.max_length })
 
 // A dictionary from the text of a word list.
 //
@@ -262,7 +458,32 @@ pub fn of_entries(l: SpellLanguage, p: SpellParams,
 // ```
 pub fn of_lines(l: SpellLanguage, p: SpellParams, text: Str,
                 separator: Str) -> Result<SpellDict, SpellFault> []
-    todo("spellcheck-nv.spelldict.of_lines")
+    var entries: [SpellEntry] = []
+    let sep_len = str.len(separator)
+    var n = 0
+    for raw in str.split_lines(text)
+        n = n + 1
+        let line = str.trim(raw)
+        if line == ""
+            continue
+        if str.starts_with(line, "#")
+            continue
+        match str.index(line, separator)
+            None     =>
+                return Err(SpellBadEntry(n, line))
+            Some(at) =>
+                let word = str.trim(str.slice(line, 0, at))
+                let rest = str.trim(str.slice(line, at + sep_len, str.len(line)))
+                if word == ""
+                    return Err(SpellBadEntry(n, line))
+                match str.to_int(rest)
+                    None        =>
+                        return Err(SpellBadFrequency(word, rest))
+                    Some(count) =>
+                        if count <= 0
+                            return Err(SpellBadFrequency(word, rest))
+                        list.push(entries, SpellEntry { word: word, count: count })
+    of_entries(l, p, entries)
 
 // A dictionary from words with no counts.
 //
@@ -283,7 +504,10 @@ pub fn of_lines(l: SpellLanguage, p: SpellParams, text: Str,
 //         Err(_) => false
 // ```
 pub fn of_words(l: SpellLanguage, p: SpellParams, words: [Str]) -> Result<SpellDict, SpellFault> []
-    todo("spellcheck-nv.spelldict.of_words")
+    var entries: [SpellEntry] = []
+    for w in words
+        list.push(entries, SpellEntry { word: w, count: 1 })
+    of_entries(l, p, entries)
 
 // The dictionary with one more word, reindexed.
 //
@@ -300,7 +524,12 @@ pub fn of_words(l: SpellLanguage, p: SpellParams, words: [Str]) -> Result<SpellD
 //         Err(_) => false
 // ```
 pub fn add(d: SpellDict, e: SpellEntry) -> Result<SpellDict, SpellFault> []
-    todo("spellcheck-nv.spelldict.add")
+    var entries: [SpellEntry] = []
+    for i in 0..list.len(d.words)
+        list.push(entries, SpellEntry { word: list.get(d.words, i, ""),
+                                        count: list.get(d.counts, i, 1) })
+    list.push(entries, e)
+    of_entries(d.language, d.params, entries)
 
 // Whether the dictionary holds this word exactly.
 //
@@ -315,7 +544,7 @@ pub fn add(d: SpellDict, e: SpellEntry) -> Result<SpellDict, SpellFault> []
 //     spelldict.has(d, w)
 // ```
 pub fn has(d: SpellDict, word: Str) -> Bool []
-    todo("spellcheck-nv.spelldict.has")
+    find_sorted(d.words, fold_word(d.language, word)) >= 0
 
 // A word's frequency, or 0 when it is not in the dictionary.
 //
@@ -326,7 +555,10 @@ pub fn has(d: SpellDict, word: Str) -> Bool []
 //     spelldict.frequency(d, w)
 // ```
 pub fn frequency(d: SpellDict, word: Str) -> Int []
-    todo("spellcheck-nv.spelldict.frequency")
+    let at = find_sorted(d.words, fold_word(d.language, word))
+    if at < 0
+        return 0
+    list.get(d.counts, at, 0)
 
 // How many words the dictionary holds.
 //
@@ -337,7 +569,7 @@ pub fn frequency(d: SpellDict, word: Str) -> Int []
 //     spelldict.word_count(d)
 // ```
 pub fn word_count(d: SpellDict) -> Int []
-    todo("spellcheck-nv.spelldict.word_count")
+    list.len(d.words)
 
 // How many delete variants the index holds.
 //
@@ -354,7 +586,10 @@ pub fn word_count(d: SpellDict) -> Int []
 //     spelldict.index_size(d)
 // ```
 pub fn index_size(d: SpellDict) -> Int []
-    todo("spellcheck-nv.spelldict.index_size")
+    var total = 0
+    for bucket in d.delete_words
+        total = total + list.len(bucket)
+    total
 
 // The word as the dictionary stores it, folded by the language's rule.
 //
@@ -370,7 +605,9 @@ pub fn index_size(d: SpellDict) -> Int []
 //     spelldict.normalize(d, u, w)
 // ```
 pub fn normalize(d: SpellDict, u: UniData, word: Str) -> Str []
-    todo("spellcheck-nv.spelldict.normalize")
+    if d.language.fold_case
+        return ucase.fold(u, word)
+    word
 
 // Whether two words could be candidates for each other under this
 // dictionary's prefix length.
@@ -387,7 +624,15 @@ pub fn normalize(d: SpellDict, u: UniData, word: Str) -> Str []
 //     spelldict.covers(d, a, b)
 // ```
 pub fn covers(d: SpellDict, a: Str, b: Str) -> Bool []
-    todo("spellcheck-nv.spelldict.covers")
+    let fa = fold_word(d.language, a)
+    let fb = fold_word(d.language, b)
+    if word_tail(d.params, fa) != word_tail(d.params, fb)
+        return false
+    let pa = word_prefix(d.params, fa)
+    let pb = word_prefix(d.params, fb)
+    match fuzzydist.osa_within(pa, pb, d.params.max_distance)
+        Some(_) => true
+        None    => false
 
 // The delete variants of a word, as the index generates them.
 //
@@ -402,4 +647,11 @@ pub fn covers(d: SpellDict, a: Str, b: Str) -> Bool []
 //     list.len(spelldict.deletes(p, w))
 // ```
 pub fn deletes(p: SpellParams, word: Str) -> [Str] []
-    todo("spellcheck-nv.spelldict.deletes")
+    if list.len(str.chars(word)) < p.min_word_length
+        return [word]
+    let prefix = word_prefix(p, word)
+    let tail = word_tail(p, word)
+    var out: [Str] = []
+    for variant in sorted_unique(delete_levels(prefix, p.max_distance))
+        list.push(out, variant + tail)
+    out

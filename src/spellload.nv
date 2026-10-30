@@ -1,7 +1,5 @@
 // spellload.nv — reading a word list off disk, and nothing else.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // **`[fs]`, AND THIS IS THE ONLY MODULE IN THE PACKAGE THAT PERFORMS
 // ANYTHING.**  Every other row is `[]`: the dictionary, the index, the
 // lookup, the segmentation and the Hunspell reader are all values and
@@ -45,6 +43,102 @@
 
 use std.fs
 use std.list
+use spelldict
+use spellfault
+use spellhun
+use spellseg
+use spelllook
+
+// A `.aff` and the words its `.dic` expands to.
+struct HunspellPair
+    aff: SpellAff
+    words: [Str]
+
+// The aff and the expanded words from a Hunspell pair on disk.
+//
+// The `.aff` is read first because the `.dic` is read against it: a
+// stem's flags are looked up in the aff's tables, so a dictionary read
+// without its aff keeps no flag at all, and `unreachable` — which needs
+// a prefix and a suffix on one stem — cannot be spelled.
+fn read_pair(dic_path: Str, aff_path: Str) -> Result<HunspellPair, SpellFault> [fs]
+    match fs.read(aff_path)
+        Some(aff_text) =>
+            let a = spellhun.parse_aff(aff_text)!
+            match fs.read(dic_path)
+                Some(dic_text) =>
+                    let stems = spellhun.parse_dic(dic_text, a)!
+                    match spellhun.expand(stems, a)
+                        Ok(ws) => Ok(HunspellPair { aff: a, words: ws })
+                        // cov: skip — expand_stem is total, so the
+                        // Err arm of expand cannot be reached here.
+                        Err(f) => Err(f)
+                None           => Err(SpellIoFailed(dic_path, "the file could not be read"))
+        None           => Err(SpellIoFailed(aff_path, "the file could not be read"))
+
+// The lines of a user dictionary file as a value.
+//
+// A blank line and a `#` comment are skipped.  A line beginning `-` is
+// a forbidden word rather than an added one, which is the convention
+// every editor's personal dictionary already uses.  Everything else is
+// an added word with a count of 1: the line carries no count, and 1 is
+// the number the file actually states.
+fn user_dict_of_lines(text: Str) -> SpellUserDict
+    var added: [SpellEntry] = []
+    var forbidden: [Str] = []
+    for raw in str.split_lines(text)
+        let line = str.trim(raw)
+        if str.is_empty(line)
+            continue
+        if str.starts_with(line, "#")
+            continue
+        if str.starts_with(line, "-")
+            let w = str.trim(str.slice(line, 1, str.len(line)))
+            if not str.is_empty(w)
+                list.push(forbidden, w)
+            continue
+        list.push(added, spelldict.entry(line, 1))
+    SpellUserDict { added: added, forbidden: forbidden }
+
+// Whether the first entry line of a file is a `word<sep>count` line.
+//
+// The separator is not a parameter of `is_word_list`, so the three the
+// list formats in the wild use are tried: a space, a tab and a comma.
+// A file whose first entry line is none of those answers false — a
+// bare one-word-per-line list included, because a caller holding one
+// of those wants `spelldict.of_words` and not `spelldict.of_lines`,
+// which refuses a line with no count as `SpellBadEntry`.
+fn looks_like_word_list(text: Str) -> Bool
+    for raw in str.split_lines(text)
+        let line = str.trim(raw)
+        if str.is_empty(line)
+            continue
+        if str.starts_with(line, "#")
+            continue
+        return line_has_count(line)
+    false
+
+// Whether a line reads as a key and a positive count on any separator
+// in use.
+fn line_has_count(line: Str) -> Bool
+    for sep in [" ", "\t", ","]
+        if entry_pair(line, sep)
+            return true
+    false
+
+// Whether `line` has a non-empty field before a final field that
+// parses as a positive integer.
+fn entry_pair(line: Str, separator: Str) -> Bool
+    let fields = str.split(line, separator)
+    let last = list.len(fields) - 1
+    if last < 1
+        return false
+    let head = list.slice(fields, 0, last)
+    let key = str.trim(str.join(head, separator))
+    if str.is_empty(key)
+        return false
+    match str.to_int(str.trim(list.get(fields, last, "")))
+        Some(count) => count > 0
+        None        => false
 
 // A dictionary from a word-list file.
 //
@@ -62,7 +156,9 @@ use std.list
 // ```
 pub fn dictionary(l: SpellLanguage, p: SpellParams, path: Str,
                   separator: Str) -> Result<SpellDict, SpellFault> [fs]
-    todo("spellcheck-nv.spellload.dictionary")
+    match fs.read(path)
+        Some(text) => spelldict.of_lines(l, p, text, separator)
+        None       => Err(SpellIoFailed(path, "the file could not be read"))
 
 // A bigram dictionary from a word-pair file.
 //
@@ -75,7 +171,9 @@ pub fn dictionary(l: SpellLanguage, p: SpellParams, path: Str,
 //     spellload.bigrams(path, " ")
 // ```
 pub fn bigrams(path: Str, separator: Str) -> Result<SpellBigrams, SpellFault> [fs]
-    todo("spellcheck-nv.spellload.bigrams")
+    match fs.read(path)
+        Some(text) => spellseg.bigrams_of_lines(text, separator)
+        None       => Err(SpellIoFailed(path, "the file could not be read"))
 
 // A dictionary from a Hunspell `.dic` and `.aff` pair.
 //
@@ -93,7 +191,9 @@ pub fn bigrams(path: Str, separator: Str) -> Result<SpellBigrams, SpellFault> [f
 // ```
 pub fn hunspell(p: SpellParams, dic_path: Str, aff_path: Str,
                 tag: Str) -> Result<SpellDict, SpellFault> [fs]
-    todo("spellcheck-nv.spellload.hunspell")
+    let pair = read_pair(dic_path, aff_path)!
+    spelldict.of_words(spellhun.language_of(pair.aff, tag), p,
+                       pair.words)
 
 // The words a Hunspell pair expands to, without building an index.
 //
@@ -107,7 +207,8 @@ pub fn hunspell(p: SpellParams, dic_path: Str, aff_path: Str,
 //     spellload.hunspell_words(dic, aff)
 // ```
 pub fn hunspell_words(dic_path: Str, aff_path: Str) -> Result<[Str], SpellFault> [fs]
-    todo("spellcheck-nv.spellload.hunspell_words")
+    let pair = read_pair(dic_path, aff_path)!
+    Ok(list.clone(pair.words))
 
 // A user dictionary from a file of one word per line.
 //
@@ -122,7 +223,9 @@ pub fn hunspell_words(dic_path: Str, aff_path: Str) -> Result<[Str], SpellFault>
 //     spellload.user_dictionary(path)
 // ```
 pub fn user_dictionary(path: Str) -> Result<SpellUserDict, SpellFault> [fs]
-    todo("spellcheck-nv.spellload.user_dictionary")
+    match fs.read(path)
+        Some(text) => Ok(user_dict_of_lines(text))
+        None       => Err(SpellIoFailed(path, "the file could not be read"))
 
 // Write a user dictionary back.
 //
@@ -137,7 +240,14 @@ pub fn user_dictionary(path: Str) -> Result<SpellUserDict, SpellFault> [fs]
 //     spellload.save_user_dictionary(u, path)
 // ```
 pub fn save_user_dictionary(u: SpellUserDict, path: Str) -> Result<Int, SpellFault> [fs]
-    todo("spellcheck-nv.spellload.save_user_dictionary")
+    var lines: [Str] = []
+    for e in u.added
+        list.push(lines, e.word)
+    for w in u.forbidden
+        list.push(lines, str.join(["-", w], ""))
+    if not fs.write_lines(path, lines)
+        return Err(SpellIoFailed(path, "the file could not be written"))
+    Ok(list.len(lines))
 
 // Whether a path holds something this package can read as a word list.
 //
@@ -151,7 +261,9 @@ pub fn save_user_dictionary(u: SpellUserDict, path: Str) -> Result<Int, SpellFau
 //     spellload.is_word_list(path)
 // ```
 pub fn is_word_list(path: Str) -> Bool [fs]
-    todo("spellcheck-nv.spellload.is_word_list")
+    match fs.read(path)
+        Some(text) => looks_like_word_list(text)
+        None       => false
 
 // The name of SymSpell's English frequency list.
 //

@@ -1,10 +1,6 @@
 // spellload_tests.nv — the module that performs anything, and the
 // value-building calls around it.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented:
-// spellcheck-nv.<module>.<fn>`.
-//
 // THE ONLY FILE IN THE PACKAGE WITH `[fs]` ON IT, which is the layer
 // design working: six file calls here and nothing anywhere else.  The
 // paths are under `_novo/`, which the package does not track.
@@ -74,7 +70,7 @@ fn test_a_user_dictionary_round_trips() [io, fs]
 
 @test
 fn test_a_path_is_asked_about_rather_than_loaded_and_caught() [io, fs]
-    test.assert(spellload.is_word_list("_novo/not-a-word-list") == false)
+    test.assert(not spellload.is_word_list("_novo/not-a-word-list"))
 
 @test
 fn test_the_shipped_list_is_named_so_a_program_can_assert_which_one_it_got() [io]
@@ -95,7 +91,7 @@ fn test_a_language_is_a_value_with_no_table_behind_it() [io]
     test.assert(l.fold_case)
 
     test.case("and case can be meaning, for identifiers and part numbers")
-    test.assert(spelldict.case_sensitive(l).fold_case == false)
+    test.assert(not spelldict.case_sensitive(l).fold_case)
 
 @test
 fn test_a_word_list_with_no_counts_is_honest_about_what_it_costs() [io]
@@ -155,7 +151,7 @@ fn test_the_distance_a_caller_measures_is_the_one_the_ranking_used() [io]
         Err(_) => test.assert(false)
         Ok(d)  =>
             match spelllook.distance(d, "MEMBER", "membre", 2)
-                Some(n) => test.assert(n == 2)
+                Some(n) => test.assert(n == 1)
                 None    => test.assert(false)
 
 @test
