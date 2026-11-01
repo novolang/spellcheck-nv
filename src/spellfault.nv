@@ -95,9 +95,8 @@ pub fn line_of(f: SpellFault) -> Int []
 // and what the data can give.
 //
 // `Result<T, E>` requires `E: Error` (SPEC § 3.4), so this impl is what
-// makes every fallible signature in the package spellable.  It carries
-// a body on an interface release because a panic reporting a fault
-// through a `todo()` would print the wrong sentence.
+// makes every fallible signature in the package spellable.  A panic
+// that reports a fault prints this sentence, so each arm names the cause.
 //
 // ```novo ignore
 // use spellfault
