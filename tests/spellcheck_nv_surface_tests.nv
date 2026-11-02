@@ -542,6 +542,8 @@ fn dic_path() -> Str
 
 @test
 fn test_a_word_list_file_is_read_and_is_separable_from_a_bare_list() [io, fs]
+    // The files go under `_novo/`, which a fresh checkout does not have yet.
+    test.assert(fs.mkdir_all("_novo"))
     let text = "# counts from the corpus\nthe 23135851162\nof 13151942776\nwhere 977844387\n"
     test.assert(fs.write(words_path(), text))
     test.assert(fs.write_lines(bare_path(), ["plain", "words", "only"]))
@@ -576,6 +578,7 @@ fn test_a_word_list_file_is_read_and_is_separable_from_a_bare_list() [io, fs]
 
 @test
 fn test_a_bigram_file_becomes_counts_and_the_missing_pair_is_a_zero() [io, fs]
+    test.assert(fs.mkdir_all("_novo"))
     test.assert(fs.write(bigram_path(), "in put 122\nthe quick 8942\nin the 31\n"))
 
     match spellload.bigrams(bigram_path(), " ")
@@ -588,6 +591,7 @@ fn test_a_bigram_file_becomes_counts_and_the_missing_pair_is_a_zero() [io, fs]
 
 @test
 fn test_a_user_dictionary_round_trips_its_forbidden_half_too() [io, fs]
+    test.assert(fs.mkdir_all("_novo"))
     test.assert(fs.write(user_path(), "# my words\n\nnovo\norbit\n-satalite\n"))
     let file = user_path()
 
@@ -610,6 +614,7 @@ fn test_a_user_dictionary_round_trips_its_forbidden_half_too() [io, fs]
 
 @test
 fn test_the_file_calls_that_cannot_open_their_path_say_which_one() [io, fs]
+    test.assert(fs.mkdir_all("_novo"))
     match spellload.user_dictionary("_novo/no_such_user_file.txt")
         Ok(_)  => test.assert(false)
         Err(f) =>
@@ -647,6 +652,7 @@ fn test_the_file_calls_that_cannot_open_their_path_say_which_one() [io, fs]
 
 @test
 fn test_a_hunspell_pair_on_disk_is_both_read_calls() [io, fs]
+    test.assert(fs.mkdir_all("_novo"))
     test.assert(fs.write(aff_path(), aff_text()))
     test.assert(fs.write(dic_path(), dic_text()))
 
