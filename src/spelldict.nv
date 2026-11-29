@@ -147,22 +147,6 @@ fn sorted_unique(xs: [Str]) -> [Str]
             list.push(uniq, s)
     uniq
 
-// Binary search over a sorted list of keys.  `delete_keys` is sorted and
-// this is the lookup that makes it a map without a map's allocation.
-fn find_sorted(xs: [Str], w: Str) -> Int
-    var lo = 0
-    var hi = list.len(xs) - 1
-    while lo <= hi
-        let mid = lo + (hi - lo) / 2
-        let at = list.get(xs, mid, "")
-        if at == w
-            return mid
-        if at < w
-            lo = mid + 1
-        else
-            hi = mid - 1
-    0 - 1
-
 // Every (key, word) pair, sorted by key and then merged into the two
 // parallel lists the dictionary publishes.
 fn build_index(p: SpellParams, words: [Str]) -> SpellIndex
@@ -544,7 +528,10 @@ pub fn add(d: SpellDict, e: SpellEntry) -> Result<SpellDict, SpellFault> []
 //     spelldict.has(d, w)
 // ```
 pub fn has(d: SpellDict, word: Str) -> Bool []
-    find_sorted(d.words, fold_word(d.language, word)) >= 0
+    let folded = fold_word(d.language, word)
+    match list.binary_search_by(d.words, x => cmp_str(x, folded))
+        Some(_) => true
+        None    => false
 
 // A word's frequency, or 0 when it is not in the dictionary.
 //
@@ -555,10 +542,10 @@ pub fn has(d: SpellDict, word: Str) -> Bool []
 //     spelldict.frequency(d, w)
 // ```
 pub fn frequency(d: SpellDict, word: Str) -> Int []
-    let at = find_sorted(d.words, fold_word(d.language, word))
-    if at < 0
-        return 0
-    list.get(d.counts, at, 0)
+    let folded = fold_word(d.language, word)
+    match list.binary_search_by(d.words, x => cmp_str(x, folded))
+        Some(at) => list.get(d.counts, at, 0)
+        None     => 0
 
 // How many words the dictionary holds.
 //
