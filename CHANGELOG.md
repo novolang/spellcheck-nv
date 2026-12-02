@@ -5,6 +5,12 @@ All notable changes to spellcheck-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.3 — 2026-12-02
+
+### Changed
+
+- `spelllook.find_key` and `spellseg.find_pair` search the sorted keys with `list.binary_search_by`; the loops are gone, 22 lines. The keys are distinct, so the answer is the same. This release requires novo 0.26.10 or later.
+
 ## 0.1.2 — 2026-11-29
 
 ### Changed

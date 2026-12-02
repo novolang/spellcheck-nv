@@ -1,6 +1,6 @@
 [package]
 name        = "spellcheck-nv"
-version     = "0.1.2"
+version     = "0.1.3"
 description = "SymSpell over a dictionary the caller loads: the deletes index built once at a fixed edit distance, lookup ranked by distance then frequency, compound-word and no-space segmentation, a scoped Hunspell .dic/.aff reader, and a user dictionary that overlays.  Every lookup is `[]` and only loading a file is `[fs]`."
 license     = "Apache-2.0"
 
@@ -31,7 +31,7 @@ category    = "text"
 tags        = ["spelling", "symspell", "hunspell", "correction", "edit-distance"]
 repository  = "https://github.com/novolang/spellcheck-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.26.3"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

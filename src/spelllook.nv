@@ -96,18 +96,7 @@ fn rerank_before(sc: Int, s: SpellSuggestion, osc: Int, o: SpellSuggestion) -> B
 
 // Binary search over the dictionary's sorted delete keys.
 fn find_key(keys: [Str], k: Str) -> Int
-    var lo = 0
-    var hi = list.len(keys) - 1
-    while lo <= hi
-        let mid = lo + (hi - lo) / 2
-        let at = str_at(keys, mid)
-        if at == k
-            return mid
-        if at < k
-            lo = mid + 1
-        else
-            hi = mid - 1
-    0 - 1
+    list.binary_search_by(keys, s => (if s < k then -1 else (if s > k then 1 else 0))) ?? -1
 
 // The dictionary's own folding, through the call `spelldict` publishes
 // for it.
